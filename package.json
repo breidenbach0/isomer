@@ -1,0 +1,21 @@
+{
+  "name": "vm-swarm-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=@vm-swarm/shared && npm run build --workspace=@vm-swarm/daemon && npm run build --workspace=@vm-swarm/dashboard",
+    "test": "npm test --workspace=@vm-swarm/shared && npm test --workspace=@vm-swarm/daemon",
+    "dev:daemon": "npm run dev --workspace=@vm-swarm/daemon",
+    "dev:dashboard": "npm run dev --workspace=@vm-swarm/dashboard",
+    "start": "node packages/daemon/dist/cli.js start"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}

@@ -1,0 +1,399 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  DEFAULT_DAEMON_SETTINGS,
+  type AuthStatus,
+  type CreateProfileInput,
+  type DaemonSettings,
+  type Profile,
+  type TaskLogEvent,
+  type TaskRecord,
+  type TaskStatus,
+  type UpdateProfileInput,
+} from '@vm-swarm/shared';
+
+export interface CreateTaskParams {
+  id?: string;
+  profile_id: string;
+  provider: Profile['provider'];
+  repo_path: string;
+  base_ref: string | null;
+  prompt: string;
+  create_worktree: boolean;
+  include_uncommitted: boolean;
+  auto_cleanup: boolean;
+  timeout_sec: number;
+  warnings?: string[];
+}
+
+export interface UpdateTaskPatch {
+  status?: TaskStatus;
+  sandbox_name?: string | null;
+  branch_name?: string | null;
+  worktree_path?: string | null;
+  warnings?: string[];
+  summary?: string | null;
+  commits?: string[];
+  diff_stat?: string | null;
+  error?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export class StateStore {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ':memory:') {
+      mkdirSync(dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        auth_mode TEXT NOT NULL,
+        model TEXT,
+        routing_hint TEXT NOT NULL DEFAULT '',
+        inherit_host_plugins INTEGER NOT NULL DEFAULT 1,
+        max_concurrency INTEGER NOT NULL DEFAULT 1,
+        offline INTEGER NOT NULL DEFAULT 0,
+        profile_dir TEXT,
+        auth_status TEXT NOT NULL DEFAULT 'unknown',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        repo_path TEXT NOT NULL,
+        base_ref TEXT,
+        prompt TEXT NOT NULL,
+        status TEXT NOT NULL,
+        sandbox_name TEXT,
+        branch_name TEXT,
+        worktree_path TEXT,
+        create_worktree INTEGER NOT NULL DEFAULT 0,
+        include_uncommitted INTEGER NOT NULL DEFAULT 0,
+        auto_cleanup INTEGER NOT NULL DEFAULT 1,
+        timeout_sec INTEGER NOT NULL DEFAULT 900,
+        warnings_json TEXT NOT NULL DEFAULT '[]',
+        summary TEXT,
+        commits_json TEXT NOT NULL DEFAULT '[]',
+        diff_stat TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS task_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        stream TEXT NOT NULL,
+        message TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_task_logs_task_id ON task_logs(task_id, id);
+
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL
+      );
+    `);
+  }
+
+  private rowToProfile(row: Record<string, unknown>): Profile {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      provider: row.provider as Profile['provider'],
+      auth_mode: row.auth_mode as Profile['auth_mode'],
+      model: row.model === null ? null : String(row.model),
+      routing_hint: String(row.routing_hint ?? ''),
+      inherit_host_plugins: Boolean(row.inherit_host_plugins),
+      max_concurrency: Number(row.max_concurrency),
+      offline: Boolean(row.offline),
+      profile_dir: row.profile_dir === null ? null : String(row.profile_dir),
+      auth_status: row.auth_status as AuthStatus,
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  private rowToTask(row: Record<string, unknown>): TaskRecord {
+    return {
+      id: String(row.id),
+      profile_id: String(row.profile_id),
+      provider: row.provider as Profile['provider'],
+      repo_path: String(row.repo_path),
+      base_ref: row.base_ref === null ? null : String(row.base_ref),
+      prompt: String(row.prompt),
+      status: row.status as TaskStatus,
+      sandbox_name: row.sandbox_name === null ? null : String(row.sandbox_name),
+      branch_name: row.branch_name === null ? null : String(row.branch_name),
+      worktree_path: row.worktree_path === null ? null : String(row.worktree_path),
+      create_worktree: Boolean(row.create_worktree),
+      include_uncommitted: Boolean(row.include_uncommitted),
+      auto_cleanup: Boolean(row.auto_cleanup),
+      timeout_sec: Number(row.timeout_sec),
+      warnings: JSON.parse(String(row.warnings_json ?? '[]')) as string[],
+      summary: row.summary === null ? null : String(row.summary),
+      commits: JSON.parse(String(row.commits_json ?? '[]')) as string[],
+      diff_stat: row.diff_stat === null ? null : String(row.diff_stat),
+      error: row.error === null ? null : String(row.error),
+      created_at: String(row.created_at),
+      started_at: row.started_at === null ? null : String(row.started_at),
+      finished_at: row.finished_at === null ? null : String(row.finished_at),
+    };
+  }
+
+  listProfiles(): Profile[] {
+    const rows = this.db
+      .prepare('SELECT * FROM profiles ORDER BY created_at ASC')
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.rowToProfile(r));
+  }
+
+  getProfile(id: string): Profile | null {
+    const row = this.db
+      .prepare('SELECT * FROM profiles WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.rowToProfile(row) : null;
+  }
+
+  createProfile(
+    input: CreateProfileInput & {
+      id?: string;
+      profile_dir?: string | null;
+      auth_status?: AuthStatus;
+    },
+  ): Profile {
+    const id = input.id ?? `prof_${randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO profiles (
+          id, name, provider, auth_mode, model, routing_hint,
+          inherit_host_plugins, max_concurrency, offline,
+          profile_dir, auth_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.provider,
+        input.auth_mode,
+        input.model ?? null,
+        input.routing_hint ?? '',
+        input.inherit_host_plugins === false ? 0 : 1,
+        input.max_concurrency ?? 1,
+        input.offline ? 1 : 0,
+        input.profile_dir ?? null,
+        input.auth_status ?? 'unknown',
+        now,
+        now,
+      );
+    return this.getProfile(id)!;
+  }
+
+  updateProfile(id: string, patch: Omit<UpdateProfileInput, 'api_key'>): Profile | null {
+    const existing = this.getProfile(id);
+    if (!existing) return null;
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE profiles SET
+          name = ?,
+          model = ?,
+          routing_hint = ?,
+          inherit_host_plugins = ?,
+          max_concurrency = ?,
+          offline = ?,
+          auth_status = ?,
+          updated_at = ?
+        WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.model !== undefined ? patch.model : existing.model,
+        patch.routing_hint ?? existing.routing_hint,
+        (patch.inherit_host_plugins ?? existing.inherit_host_plugins) ? 1 : 0,
+        patch.max_concurrency ?? existing.max_concurrency,
+        (patch.offline ?? existing.offline) ? 1 : 0,
+        patch.auth_status ?? existing.auth_status,
+        now,
+        id,
+      );
+    return this.getProfile(id);
+  }
+
+  deleteProfile(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM profiles WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  createTask(params: CreateTaskParams): TaskRecord {
+    const id = params.id ?? `task_${randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO tasks (
+          id, profile_id, provider, repo_path, base_ref, prompt, status,
+          create_worktree, include_uncommitted, auto_cleanup, timeout_sec,
+          warnings_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        params.profile_id,
+        params.provider,
+        params.repo_path,
+        params.base_ref,
+        params.prompt,
+        params.create_worktree ? 1 : 0,
+        params.include_uncommitted ? 1 : 0,
+        params.auto_cleanup ? 1 : 0,
+        params.timeout_sec,
+        JSON.stringify(params.warnings ?? []),
+        now,
+      );
+    return this.getTask(id)!;
+  }
+
+  getTask(id: string): TaskRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM tasks WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.rowToTask(row) : null;
+  }
+
+  listTasks(limit = 100): TaskRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => this.rowToTask(r));
+  }
+
+  listActiveSandboxTasks(): TaskRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM tasks WHERE sandbox_name IS NOT NULL ORDER BY created_at DESC')
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.rowToTask(r));
+  }
+
+  updateTask(id: string, patch: UpdateTaskPatch): TaskRecord | null {
+    const existing = this.getTask(id);
+    if (!existing) return null;
+
+    this.db
+      .prepare(
+        `UPDATE tasks SET
+          status = ?,
+          sandbox_name = ?,
+          branch_name = ?,
+          worktree_path = ?,
+          warnings_json = ?,
+          summary = ?,
+          commits_json = ?,
+          diff_stat = ?,
+          error = ?,
+          started_at = ?,
+          finished_at = ?
+        WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? existing.status,
+        patch.sandbox_name !== undefined ? patch.sandbox_name : existing.sandbox_name,
+        patch.branch_name !== undefined ? patch.branch_name : existing.branch_name,
+        patch.worktree_path !== undefined ? patch.worktree_path : existing.worktree_path,
+        JSON.stringify(patch.warnings ?? existing.warnings),
+        patch.summary !== undefined ? patch.summary : existing.summary,
+        JSON.stringify(patch.commits ?? existing.commits),
+        patch.diff_stat !== undefined ? patch.diff_stat : existing.diff_stat,
+        patch.error !== undefined ? patch.error : existing.error,
+        patch.started_at !== undefined ? patch.started_at : existing.started_at,
+        patch.finished_at !== undefined ? patch.finished_at : existing.finished_at,
+        id,
+      );
+    return this.getTask(id);
+  }
+
+  appendTaskLog(
+    taskId: string,
+    stream: TaskLogEvent['stream'],
+    message: string,
+  ): TaskLogEvent {
+    const timestamp = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        'INSERT INTO task_logs (task_id, timestamp, stream, message) VALUES (?, ?, ?, ?)',
+      )
+      .run(taskId, timestamp, stream, message);
+    return {
+      id: Number(res.lastInsertRowid),
+      task_id: taskId,
+      timestamp,
+      stream,
+      message,
+    };
+  }
+
+  getTaskLogs(taskId: string, limit = 500): TaskLogEvent[] {
+    const rows = this.db
+      .prepare(
+        'SELECT id, task_id, timestamp, stream, message FROM task_logs WHERE task_id = ? ORDER BY id DESC LIMIT ?',
+      )
+      .all(taskId, limit) as Record<string, unknown>[];
+    return rows
+      .reverse()
+      .map((r) => ({
+        id: Number(r.id),
+        task_id: String(r.task_id),
+        timestamp: String(r.timestamp),
+        stream: r.stream as TaskLogEvent['stream'],
+        message: String(r.message),
+      }));
+  }
+
+  getSettings(): DaemonSettings {
+    const row = this.db
+      .prepare("SELECT value_json FROM settings WHERE key = 'daemon'")
+      .get() as { value_json: string } | undefined;
+    if (!row) {
+      return { ...DEFAULT_DAEMON_SETTINGS };
+    }
+    return {
+      ...DEFAULT_DAEMON_SETTINGS,
+      ...(JSON.parse(row.value_json) as Partial<DaemonSettings>),
+    };
+  }
+
+  updateSettings(patch: Partial<DaemonSettings>): DaemonSettings {
+    const merged = { ...this.getSettings(), ...patch };
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value_json) VALUES ('daemon', ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
+      )
+      .run(JSON.stringify(merged));
+    return merged;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

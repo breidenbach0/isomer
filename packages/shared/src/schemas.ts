@@ -1,0 +1,76 @@
+import { z } from 'zod';
+
+export const ProviderIdSchema = z.enum(['claude', 'codex', 'gemini']);
+
+export const AuthModeSchema = z.enum(['host_default', 'oauth_profile', 'api_key']);
+
+export const AuthStatusSchema = z.enum([
+  'connected',
+  'needs_login',
+  'missing_key',
+  'cli_missing',
+  'unknown',
+]);
+
+export const CreateProfileSchema = z
+  .object({
+    name: z.string().trim().min(1, 'Profile name is required').max(120),
+    provider: ProviderIdSchema,
+    auth_mode: AuthModeSchema,
+    model: z.string().trim().min(1).max(120).nullable().optional(),
+    routing_hint: z.string().max(1000).optional().default(''),
+    inherit_host_plugins: z.boolean().optional().default(true),
+    max_concurrency: z.number().int().min(1).max(16).optional().default(1),
+    offline: z.boolean().optional().default(false),
+    api_key: z.string().min(1).optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.auth_mode === 'api_key' && !val.api_key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['api_key'],
+        message: 'api_key is required when auth_mode is "api_key"',
+      });
+    }
+  });
+
+export const UpdateProfileSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  model: z.string().trim().min(1).max(120).nullable().optional(),
+  routing_hint: z.string().max(1000).optional(),
+  inherit_host_plugins: z.boolean().optional(),
+  max_concurrency: z.number().int().min(1).max(16).optional(),
+  offline: z.boolean().optional(),
+  api_key: z.string().min(1).optional(),
+  auth_status: AuthStatusSchema.optional(),
+});
+
+export const DelegateTaskSchema = z.object({
+  profile_id: z.string().trim().min(1, 'profile_id is required'),
+  repo_path: z.string().trim().min(1, 'repo_path is required'),
+  prompt: z.string().trim().min(1, 'prompt is required').max(100_000),
+  base_ref: z.string().trim().min(1).max(200).optional(),
+  create_worktree: z.boolean().optional(),
+  include_uncommitted: z.boolean().optional().default(false),
+  auto_cleanup: z.boolean().optional(),
+  timeout_sec: z.number().int().min(10).max(7200).optional(),
+  async: z.boolean().optional().default(false),
+});
+
+export const UpdateSettingsSchema = z.object({
+  max_concurrent_vms: z.number().int().min(1).max(32).optional(),
+  default_timeout_sec: z.number().int().min(30).max(7200).optional(),
+  default_create_worktree: z.boolean().optional(),
+  default_auto_cleanup: z.boolean().optional(),
+  vm_idle_ttl_sec: z.number().int().min(60).max(86400).optional(),
+});
+
+export const DEFAULT_DAEMON_PORT = 4317;
+export const DEFAULT_DAEMON_HOST = '127.0.0.1';
+export const DEFAULT_DAEMON_SETTINGS = {
+  max_concurrent_vms: 4,
+  default_timeout_sec: 900,
+  default_create_worktree: false,
+  default_auto_cleanup: true,
+  vm_idle_ttl_sec: 1800,
+} as const;
