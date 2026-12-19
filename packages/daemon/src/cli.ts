@@ -75,13 +75,17 @@ async function main(): Promise<void> {
     const sandbox = getFlagValue(args, '--sandbox');
     const workspace = getFlagValue(args, '--workspace');
     const envFile = getFlagValue(args, '--env-file');
+    const redactFile = getFlagValue(args, '--redact-file');
     if (!sandbox || !workspace) {
       console.error(
-        'Usage: isomer bridge --sandbox <name> --workspace <path> [--env-file <path-in-sandbox>]',
+        'Usage: isomer bridge --sandbox <name> --workspace <path> [--env-file <path-in-sandbox>] [--redact-file <host-path>]',
       );
       process.exit(1);
     }
-    await runVmBridgeStdio(sandbox, workspace, { envFile: envFile ?? null });
+    await runVmBridgeStdio(sandbox, workspace, {
+      envFile: envFile ?? null,
+      redactFile: redactFile ?? null,
+    });
     return;
   }
 

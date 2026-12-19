@@ -328,11 +328,11 @@ export function renderOrchestratorInstructions(caps: OrchestratorCapabilities): 
   lines.push('', '## Shared environment variables (Isomer vault)');
   if (caps.shared_env.length === 0) {
     lines.push(
-      'None configured. If a task needs credentials or service URLs, ask the user to add them in Isomer → Settings → Vault. Never put secret values into task prompts.',
+      'None configured. If a task needs credentials or service URLs, ask the user to add them in Isomer → Settings → Vault. Never ask for secret values in the chat and never put them into task prompts.',
     );
   } else {
     lines.push(
-      'Isomer injects these automatically; you never see the values and you do not need to pass them. Tell workers to use them by name (e.g. `$NAME`) and never to print, log or commit their values.',
+      'Isomer injects these automatically; you never see the values and you do not need to pass them. Tell workers to use them by name (e.g. `$NAME`) and never to print, log or commit their values. Tool output that contains a secret value reaches workers as `[redacted:NAME]`, and a file that contains one is withheld; that is expected, not an error.',
     );
     const global = caps.shared_env.filter((e) => e.scope === 'global');
     const byProject = new Map<string, OrchestratorSharedEnvEntry[]>();
@@ -374,7 +374,7 @@ export function renderOrchestratorInstructions(caps: OrchestratorCapabilities): 
     '4. Poll `get_task_status` at a calm pace (not in a tight loop). Read `get_task_result` for every finished task and review the diff before you report success.',
     '5. Integrate by merging or cherry-picking `agent/<task-id>` branches yourself, or ask the user. Then `cleanup_task` tasks you no longer need.',
     '6. On "Resource limit exceeded", wait for running tasks or clean up finished ones; do not retry in a loop. On a failed task, read its logs, fix the prompt, and delegate again.',
-    '7. Never paste secrets into prompts, and never ask workers to reveal vault values.',
+    '7. Never ask the user to paste passwords, API keys or tokens into the chat, and never put them into prompts. If a task needs a credential that is missing, name the variable and ask the user to add it in Isomer → Settings → Vault, then delegate again. Never ask workers to reveal vault values.',
   );
 
   const custom = caps.custom_instructions.trim();

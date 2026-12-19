@@ -1,6 +1,7 @@
 export * from './db/store.js';
 export * from './vault/secrets.js';
 export * from './vault/shared-env.js';
+export * from './vault/redact.js';
 export * from './sbx/manager.js';
 export * from './bridge/path-guard.js';
 export * from './bridge/server.js';

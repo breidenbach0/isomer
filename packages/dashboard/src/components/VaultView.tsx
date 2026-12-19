@@ -3,18 +3,28 @@ import {
   Box,
   Eye,
   EyeOff,
+  FileLock2,
   FolderGit2,
   Globe,
+  History,
   KeyRound,
   Lock,
   Pencil,
   Plus,
+  ShieldAlert,
   ShieldCheck,
+  SquarePen,
   Terminal,
   Trash2,
   X,
 } from 'lucide-react';
-import type { SharedEnvScope, SharedEnvTarget, SharedEnvVar } from '@vm-swarm/shared';
+import type {
+  SharedEnvScope,
+  SharedEnvTarget,
+  SharedEnvUsageEntry,
+  SharedEnvUsageEvent,
+  SharedEnvVar,
+} from '@vm-swarm/shared';
 import { api } from '../api';
 
 interface ProjectOption {
@@ -54,6 +64,74 @@ function targetLabel(target: SharedEnvTarget): string {
   return TARGET_OPTIONS.find((t) => t.id === target)?.label ?? target;
 }
 
+function timeAgo(iso: string): string {
+  const seconds = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  if (seconds < 60) return 'just now';
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.round(hours / 24);
+  return days < 30 ? `${days} d ago` : new Date(iso).toLocaleDateString();
+}
+
+const USAGE_EVENTS: Record<
+  SharedEnvUsageEvent,
+  { label: string; icon: React.ComponentType<{ className?: string }>; tone: string }
+> = {
+  injected: { label: 'Given to a task', icon: KeyRound, tone: 'text-zinc-300' },
+  redacted: { label: 'Hidden from agent output', icon: ShieldAlert, tone: 'text-amber-300' },
+  withheld: { label: 'File read withheld', icon: FileLock2, tone: 'text-amber-300' },
+  created: { label: 'Created', icon: Plus, tone: 'text-zinc-400' },
+  updated: { label: 'Settings changed', icon: SquarePen, tone: 'text-zinc-400' },
+  value_changed: { label: 'Value replaced', icon: Lock, tone: 'text-zinc-400' },
+};
+
+function UsageLog({ envId }: { envId: string }) {
+  const [entries, setEntries] = useState<SharedEnvUsageEntry[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getSharedEnvUsage(envId)
+      .then((res) => !cancelled && setEntries(res.entries))
+      .catch((err) => !cancelled && setError(err instanceof Error ? err.message : String(err)));
+    return () => {
+      cancelled = true;
+    };
+  }, [envId]);
+
+  if (error) return <div className="text-[11px] text-red-300">{error}</div>;
+  if (entries === null) return <div className="text-[11px] text-zinc-500">Loading history…</div>;
+  if (entries.length === 0) {
+    return <div className="text-[11px] text-zinc-500">No activity recorded yet.</div>;
+  }
+  return (
+    <ul className="space-y-1">
+      {entries.map((e) => {
+        const meta = USAGE_EVENTS[e.event] ?? USAGE_EVENTS.updated;
+        const Icon = meta.icon;
+        return (
+          <li key={e.id} className="flex items-center gap-2 text-[11px] min-w-0">
+            <Icon className={`w-3 h-3 shrink-0 ${meta.tone}`} />
+            <span className={`shrink-0 ${meta.tone}`}>{meta.label}</span>
+            {e.detail && <span className="text-zinc-500 truncate">{e.detail}</span>}
+            {e.task_id && (
+              <span className="font-mono text-zinc-600 truncate" title={e.task_id}>
+                {e.task_id}
+              </span>
+            )}
+            <span className="ml-auto shrink-0 text-zinc-600" title={new Date(e.created_at).toLocaleString()}>
+              {timeAgo(e.created_at)}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 interface Draft {
   id: string | null;
   name: string;
@@ -90,6 +168,7 @@ export function VaultView({ projects }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -481,78 +560,121 @@ export function VaultView({ projects }: Props) {
                   </div>
                   <div className="rounded-xl border border-white/[0.07] divide-y divide-white/[0.06] overflow-hidden">
                     {group.items.map((entry) => (
-                      <div
-                        key={entry.id}
-                        className="flex items-center gap-3 px-3.5 py-2.5 bg-[#09090b]"
-                      >
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-xs font-mono font-medium text-zinc-100">
-                              {entry.name}
-                            </span>
-                            <span
-                              className={`px-1.5 py-px rounded text-[10px] font-medium border ${
-                                entry.secret
-                                  ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
-                                  : 'bg-white/[0.04] border-white/[0.08] text-zinc-400'
-                              }`}
-                            >
-                              {entry.secret ? 'secret' : 'plain'}
-                            </span>
-                            <span className="px-1.5 py-px rounded text-[10px] border bg-white/[0.04] border-white/[0.08] text-zinc-400">
-                              {targetLabel(entry.target)}
-                            </span>
-                            {!entry.has_value && (
-                              <span className="px-1.5 py-px rounded text-[10px] border bg-amber-500/10 border-amber-500/25 text-amber-300">
-                                value missing
+                      <div key={entry.id} className="bg-[#09090b]">
+                        <div className="flex items-center gap-3 px-3.5 py-2.5">
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs font-mono font-medium text-zinc-100">
+                                {entry.name}
                               </span>
+                              <span
+                                className={`px-1.5 py-px rounded text-[10px] font-medium border ${
+                                  entry.secret
+                                    ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                                    : 'bg-white/[0.04] border-white/[0.08] text-zinc-400'
+                                }`}
+                              >
+                                {entry.secret ? 'secret' : 'plain'}
+                              </span>
+                              <span className="px-1.5 py-px rounded text-[10px] border bg-white/[0.04] border-white/[0.08] text-zinc-400">
+                                {targetLabel(entry.target)}
+                              </span>
+                              {entry.unreadable ? (
+                                <span
+                                  className="px-1.5 py-px rounded text-[10px] border bg-red-500/10 border-red-500/25 text-red-300"
+                                  title="The vault could not open this value, for example because its key is missing. Tasks skip it; you can still delete it."
+                                >
+                                  can't be opened
+                                </span>
+                              ) : (
+                                !entry.has_value && (
+                                  <span className="px-1.5 py-px rounded text-[10px] border bg-amber-500/10 border-amber-500/25 text-amber-300">
+                                    value missing
+                                  </span>
+                                )
+                              )}
+                              {entry.last_exposed_at && (
+                                <span
+                                  className="inline-flex items-center gap-1 px-1.5 py-px rounded text-[10px] border bg-amber-500/10 border-amber-500/25 text-amber-300"
+                                  title="An agent's tool output contained this value. Isomer hid it before it reached the model. Open History for details."
+                                >
+                                  <ShieldAlert className="w-2.5 h-2.5" />
+                                  hidden from output {timeAgo(entry.last_exposed_at)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] font-mono text-zinc-500 truncate">
+                              {entry.secret ? '••••••••••••' : (entry.value ?? '')}
+                            </div>
+                            {entry.description && (
+                              <div className="text-[11px] text-zinc-500 truncate">
+                                {entry.description}
+                              </div>
                             )}
+                            <div className="text-[10px] text-zinc-600">
+                              {entry.last_used_at
+                                ? `Last given to a task ${timeAgo(entry.last_used_at)}`
+                                : 'Not used by a task yet'}
+                            </div>
                           </div>
-                          <div className="text-[11px] font-mono text-zinc-500 truncate">
-                            {entry.secret ? '••••••••••••' : (entry.value ?? '')}
-                          </div>
-                          {entry.description && (
-                            <div className="text-[11px] text-zinc-500 truncate">
-                              {entry.description}
+                          {confirmDelete === entry.id ? (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void remove(entry.id)}
+                                className="px-2.5 py-1 rounded-md bg-red-500/15 border border-red-500/30 text-[11px] text-red-200 hover:bg-red-500/25 cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDelete(null)}
+                                className="px-2.5 py-1 rounded-md bg-white/[0.04] border border-white/[0.09] text-[11px] text-zinc-300 cursor-pointer"
+                              >
+                                Keep
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setHistoryOpen((open) => (open === entry.id ? null : entry.id))
+                                }
+                                className={`p-1.5 rounded-md hover:bg-white/[0.08] hover:text-zinc-100 cursor-pointer ${
+                                  historyOpen === entry.id ? 'text-zinc-100 bg-white/[0.06]' : 'text-zinc-500'
+                                }`}
+                                aria-label={`History of ${entry.name}`}
+                                aria-expanded={historyOpen === entry.id}
+                                title="History"
+                              >
+                                <History className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEdit(entry)}
+                                className="p-1.5 rounded-md hover:bg-white/[0.08] text-zinc-500 hover:text-zinc-100 cursor-pointer"
+                                aria-label={`Edit ${entry.name}`}
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDelete(entry.id)}
+                                className="p-1.5 rounded-md hover:bg-red-500/15 text-zinc-500 hover:text-red-300 cursor-pointer"
+                                aria-label={`Delete ${entry.name}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             </div>
                           )}
                         </div>
-                        {confirmDelete === entry.id ? (
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void remove(entry.id)}
-                              className="px-2.5 py-1 rounded-md bg-red-500/15 border border-red-500/30 text-[11px] text-red-200 hover:bg-red-500/25 cursor-pointer"
-                            >
-                              Delete
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDelete(null)}
-                              className="px-2.5 py-1 rounded-md bg-white/[0.04] border border-white/[0.09] text-[11px] text-zinc-300 cursor-pointer"
-                            >
-                              Keep
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => openEdit(entry)}
-                              className="p-1.5 rounded-md hover:bg-white/[0.08] text-zinc-500 hover:text-zinc-100 cursor-pointer"
-                              aria-label={`Edit ${entry.name}`}
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDelete(entry.id)}
-                              className="p-1.5 rounded-md hover:bg-red-500/15 text-zinc-500 hover:text-red-300 cursor-pointer"
-                              aria-label={`Delete ${entry.name}`}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                        {historyOpen === entry.id && (
+                          <div className="px-3.5 pb-3 pt-1 border-t border-white/[0.05] bg-white/[0.015]">
+                            <div className="pt-1.5">
+                              <UsageLog envId={entry.id} />
+                            </div>
                           </div>
                         )}
                       </div>
@@ -572,7 +694,9 @@ export function VaultView({ projects }: Props) {
         <ul className="space-y-1.5 text-xs text-zinc-400 list-disc pl-4 marker:text-zinc-600">
           <li>
             <span className="text-zinc-200">Encrypted at rest</span> in the macOS Keychain, or in an
-            AES-256-GCM vault file (mode 0600) on other systems.
+            AES-256-GCM vault file (mode 0600) on other systems. If the file's key is missing,
+            Isomer refuses to create a new one or overwrite the vault; entries it can't open are
+            skipped by tasks and can still be deleted.
           </li>
           <li>
             <span className="text-zinc-200">Sandbox commands:</span> exported for every{' '}
@@ -586,16 +710,27 @@ export function VaultView({ projects }: Props) {
           </li>
           <li>A project variable overrides a global one with the same name.</li>
           <li>
-            <span className="text-amber-300">Agents can read what they receive</span> — that is how
-            they use it. If an agent prints a value, it reaches its model provider; it could also
-            commit it. Prefer narrowly scoped, revocable credentials (test databases, short-lived
-            or read-only tokens).
+            <span className="text-zinc-200">Hidden from the model:</span> before any tool result
+            reaches the agent's model, Isomer replaces secret values with{' '}
+            <code className="font-mono text-zinc-300">[redacted:NAME]</code>, also when they are
+            JSON-escaped, URL- or form-encoded, or base64-encoded on their own. A file that
+            contains one is withheld. Task logs and summaries are cleaned the same way.
+          </li>
+          <li>
+            <span className="text-amber-300">Agents can still use what they receive</span> — that
+            is how it works. A value changed in any other way (split, encrypted, encoded together
+            with other data) is not recognised, and an agent could write a value into a commit or
+            send it to a host your network rules allow. Prefer narrowly scoped, revocable
+            credentials (test databases, short-lived or read-only tokens).
+          </li>
+          <li>
+            <span className="text-zinc-200">Every use is logged:</span> open{' '}
+            <History className="inline w-3 h-3 -mt-0.5" /> History on a variable to see which tasks
+            received it and when its value turned up in agent output.
           </li>
           <li>
             Orchestrators and workers are told the <span className="text-zinc-200">names</span>{' '}
-            only, and secret values are replaced with{' '}
-            <code className="font-mono text-zinc-300">[redacted:NAME]</code> in task logs and
-            summaries.
+            only, and never to ask you for a secret in chat.
           </li>
         </ul>
       </div>

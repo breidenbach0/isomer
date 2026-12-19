@@ -15,6 +15,8 @@ export interface AdapterContext {
   sandboxEnvFile?: string | null;
   /** Names of shared vault variables available to `vm_exec`, for the worker prompt. */
   sharedEnvNames?: string[];
+  /** Host file with the task's secret values, which `vm_bridge` scrubs from its output. */
+  redactFile?: string | null;
 }
 
 export interface CliInvocation {
@@ -118,6 +120,9 @@ export function buildBridgeArgs(ctx: AdapterContext): string[] {
   if (ctx.sandboxEnvFile) {
     args.push('--env-file', ctx.sandboxEnvFile);
   }
+  if (ctx.redactFile) {
+    args.push('--redact-file', ctx.redactFile);
+  }
   return args;
 }
 
@@ -132,7 +137,7 @@ export function buildWorkerPrompt(
       ? [
           `- These shared environment variables are set for every \`vm_exec\` command: ${sharedEnvNames
             .map((name) => '$' + name)
-            .join(', ')}. Use them by name; never print, log, write to files or commit their values.`,
+            .join(', ')}. Use them by name; never print, log, write to files or commit their values. Tool output shows their values as [redacted:NAME] and files that contain them are withheld; that is expected.`,
         ]
       : [];
   return [
@@ -142,6 +147,7 @@ export function buildWorkerPrompt(
     '- Use ONLY the `vm_bridge` MCP tools (`vm_list_files`, `vm_read_file`, `vm_write_file`, `vm_edit_file`, `vm_search`, `vm_exec`, `vm_git_status`, `vm_git_commit`) to inspect code, edit files, run builds/tests, and commit your changes.',
     '- Before finishing, run relevant verification commands via `vm_exec` and commit your changes inside the MicroVM using `vm_git_commit`.',
     ...envLines,
+    '- Never ask for passwords, API keys or tokens and never hard-code them. If a credential is missing, stop and report the variable name you need, so the user can add it in Isomer → Settings → Vault.',
     '- End with a concise summary of what you changed and verified.',
     '',
     'TASK:',

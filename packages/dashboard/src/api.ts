@@ -13,6 +13,7 @@ import type {
   RuntimeInstallState,
   RuntimesResponse,
   SandboxRuntime,
+  SharedEnvUsageResponse,
   SharedEnvVar,
   SystemResourcesInfo,
   TaskAttachmentInput,
@@ -121,6 +122,8 @@ const realApi = {
     apiFetch<{ deleted: boolean }>(`/api/vault/env/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  getSharedEnvUsage: (id: string) =>
+    apiFetch<SharedEnvUsageResponse>(`/api/vault/env/${encodeURIComponent(id)}/usage`),
   getOrchestratorContext: () =>
     apiFetch<OrchestratorContextResponse>('/api/orchestrator/context'),
   getService: () => apiFetch<BackgroundServiceStatus>('/api/service'),

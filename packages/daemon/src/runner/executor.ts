@@ -36,10 +36,16 @@ import {
   taskWorktreePathInVm,
   type SandboxInfo,
 } from '../sbx/manager.js';
+import {
+  readRedactionHits,
+  removeRedactionFiles,
+  writeRedactionFile,
+} from '../vault/redact.js';
 import type { SecretVault } from '../vault/secrets.js';
 import {
   buildSandboxEnvScript,
   createSecretRedactor,
+  type ResolvedSharedEnv,
   type SharedEnvService,
 } from '../vault/shared-env.js';
 import { TaskScheduler } from './queue.js';
@@ -652,6 +658,9 @@ export class TaskExecutor extends EventEmitter {
     let repoRootInVm = '';
     let taskWorkdir = '';
     let sandboxEnvFile: string | null = null;
+    // Host file the vm_bridge reads to scrub secret values from tool output.
+    let redactFile: string | null = null;
+    let sharedEnvEntries: ResolvedSharedEnv['entries'] = [];
     // Removes shared secret values from everything this task logs or stores.
     let redact: (text: string) => string = (text) => text;
 
@@ -744,12 +753,23 @@ export class TaskExecutor extends EventEmitter {
       const sandboxEnvNames = sharedEnv ? Object.keys(sharedEnv.sandbox).sort() : [];
       if (sharedEnv) {
         redact = createSecretRedactor(sharedEnv.secrets);
+        sharedEnvEntries = sharedEnv.entries;
         if (sharedEnv.missing.length > 0) {
           this.log(
             taskId,
             'system',
             `Skipped shared variable(s) with no stored value: ${sharedEnv.missing.join(', ')}`,
           );
+        }
+        if (sharedEnv.unreadable.length > 0) {
+          this.log(
+            taskId,
+            'stderr',
+            `Skipped shared variable(s) the vault could not open: ${sharedEnv.unreadable.join(', ')}`,
+          );
+        }
+        if (sharedEnv.secrets.length > 0) {
+          redactFile = writeRedactionFile(this.dataDir, taskId, sharedEnv.secrets);
         }
         const script = buildSandboxEnvScript(sharedEnv.sandbox);
         if (script) {
@@ -780,6 +800,7 @@ export class TaskExecutor extends EventEmitter {
         binaryPath,
         sandboxEnvFile,
         sharedEnvNames: sandboxEnvNames,
+        redactFile,
       });
       if (sharedEnv) {
         const workerNames: string[] = [];
@@ -793,6 +814,20 @@ export class TaskExecutor extends EventEmitter {
             taskId,
             'system',
             `Injected shared variable(s) into the worker process: ${workerNames.sort().join(', ')}`,
+          );
+        }
+        if (this.sharedEnv) {
+          const inSandbox = new Set(sandboxEnvFile ? sandboxEnvNames : []);
+          const inWorker = new Set(workerNames);
+          this.recordSharedEnv(() =>
+            this.sharedEnv!.recordInjection(
+              taskId,
+              sharedEnv.entries.map((e) => ({
+                id: e.id,
+                sandbox: inSandbox.has(e.name),
+                worker: inWorker.has(e.name),
+              })),
+            ),
           );
         }
       }
@@ -959,6 +994,10 @@ export class TaskExecutor extends EventEmitter {
       if (sandboxEnvFile) {
         await this.sbx.removeSandboxEnvFile(sandboxName, sandboxEnvFile).catch(() => {});
       }
+      if (redactFile) {
+        this.reportRedactions(taskId, redactFile, sharedEnvEntries);
+        removeRedactionFiles(redactFile);
+      }
       rmSync(lockdownDir, { recursive: true, force: true });
       try {
         this.store.trimTaskLogs(taskId, 5_000);
@@ -966,6 +1005,38 @@ export class TaskExecutor extends EventEmitter {
         // log retention is best-effort
       }
     }
+  }
+
+  /** The usage log is informational: a failure to write it never fails a task. */
+  private recordSharedEnv(write: () => unknown): void {
+    try {
+      write();
+    } catch {
+      // best effort
+    }
+  }
+
+  /** Logs and records the vault values the vm_bridge hid from the agent's tool output. */
+  private reportRedactions(
+    taskId: string,
+    redactFile: string,
+    entries: ResolvedSharedEnv['entries'],
+  ): void {
+    const hits = readRedactionHits(redactFile);
+    if (hits.length === 0 || !this.sharedEnv) return;
+    let totals = new Map<string, number>();
+    this.recordSharedEnv(() => {
+      totals = this.sharedEnv!.recordExposures(taskId, entries, hits);
+    });
+    if (totals.size === 0) return;
+    const withheld = hits.some((h) => h.kind === 'withheld');
+    this.log(
+      taskId,
+      'system',
+      `Hid vault value(s) that appeared in agent tool output: ${[...totals.entries()]
+        .map(([name, n]) => `${name} (${n}×)`)
+        .join(', ')}${withheld ? '; file reads containing them were withheld' : ''}`,
+    );
   }
 
   private failTask(taskId: string, errorMessage: string): void {

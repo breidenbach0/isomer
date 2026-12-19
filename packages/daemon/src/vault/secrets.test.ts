@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -19,6 +19,40 @@ describe('SecretVault', () => {
 
       await vault.deleteSecret('prof_1');
       expect(await vault.getSecret('prof_1')).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when the key is missing or wrong, and never overwrites the vault', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vm-swarm-vault-'));
+    try {
+      const vaultFile = join(dir, 'vault.enc');
+      const keyFile = join(dir, '.vault.key');
+      await new EncryptedFileVault(vaultFile).setSecret('env:a', 'value-a');
+      const before = readFileSync(vaultFile, 'utf8');
+      const realKey = readFileSync(keyFile, 'utf8');
+
+      // Missing key: no new key is created, reads and writes stop.
+      rmSync(keyFile);
+      const noKey = new EncryptedFileVault(vaultFile);
+      await expect(noKey.getSecret('env:a')).rejects.toThrow(/key .* is missing/);
+      await expect(noKey.setSecret('env:b', 'value-b')).rejects.toThrow(/is missing/);
+      expect(existsSync(keyFile)).toBe(false);
+      expect(readFileSync(vaultFile, 'utf8')).toBe(before);
+
+      // Wrong key: same, and the message says nothing was changed.
+      writeFileSync(keyFile, 'f'.repeat(64), { mode: 0o600 });
+      const wrongKey = new EncryptedFileVault(vaultFile);
+      await expect(wrongKey.setSecret('env:b', 'value-b')).rejects.toThrow(/Nothing was changed/);
+      expect(readFileSync(vaultFile, 'utf8')).toBe(before);
+
+      // Restoring the key brings every value back.
+      writeFileSync(keyFile, realKey, { mode: 0o600 });
+      expect(await new EncryptedFileVault(vaultFile).getSecret('env:a')).toBe('value-a');
+      // Writes go through a temporary file that is renamed into place.
+      await new EncryptedFileVault(vaultFile).setSecret('env:b', 'value-b');
+      expect(readdirSync(dir).filter((f) => f.endsWith('.tmp'))).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

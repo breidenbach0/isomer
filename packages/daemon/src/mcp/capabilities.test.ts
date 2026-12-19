@@ -85,6 +85,8 @@ describe('orchestrator briefing', () => {
     expect(instructions).toContain('Only for `/Users/dev/app`');
     expect(instructions).toContain('`SENTRY_DSN` (secret, sandbox commands + worker process)');
     expect(instructions).toContain('## Rules from the user\nAlways run the full test suite');
+    expect(instructions).toContain('Never ask the user to paste passwords, API keys or tokens into the chat');
+    expect(instructions).toContain('reaches workers as `[redacted:NAME]`');
 
     const everything = JSON.stringify(capabilities) + instructions;
     expect(everything).not.toContain('pa55word');

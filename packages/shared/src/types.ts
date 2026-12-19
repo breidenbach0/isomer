@@ -328,8 +328,37 @@ export interface SharedEnvVar {
   /** The value, for entries that are not secret; always null for secrets. */
   value: string | null;
   has_value: boolean;
+  /** The vault could not open the stored value (e.g. its key is missing). It can still be deleted. */
+  unreadable: boolean;
+  /** When a task last received this variable. */
+  last_used_at: string | null;
+  /** When this value last turned up in agent tool output (and was redacted or withheld). */
+  last_exposed_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export type SharedEnvUsageEvent =
+  | 'created'
+  | 'updated'
+  | 'value_changed'
+  | 'injected'
+  | 'redacted'
+  | 'withheld';
+
+/** One entry of a shared variable's usage log. Never contains the value. */
+export interface SharedEnvUsageEntry {
+  id: number;
+  env_id: string;
+  task_id: string | null;
+  event: SharedEnvUsageEvent;
+  /** Plain-language detail, e.g. "sandbox + worker process" or "2× vm_exec". */
+  detail: string;
+  created_at: string;
+}
+
+export interface SharedEnvUsageResponse {
+  entries: SharedEnvUsageEntry[];
 }
 
 export interface CreateSharedEnvInput {
