@@ -6,6 +6,8 @@ import { getAdapter, resolveCliBinary } from '../adapters/index.js';
 import type { StateStore } from '../db/store.js';
 
 const URL_REGEX = /https?:\/\/[^\s"'<>]+/g;
+const ANSI_REGEX = /\x1b\[[0-9;]*[A-Za-z]/g;
+const LOCAL_CALLBACK_REGEX = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i;
 
 export class OAuthSessionManager {
   private readonly sessions = new Map<
@@ -63,15 +65,30 @@ export class OAuthSessionManager {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    if (cmd.initialStdin && child.stdin?.writable) {
+      try {
+        child.stdin.write(cmd.initialStdin);
+      } catch {
+        // ignore if child exited immediately
+      }
+    }
+
     const recordOutput = (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
+      const text = chunk.toString('utf8').replace(ANSI_REGEX, '');
       state.output = (state.output + text).slice(-8000);
       const found = text.match(URL_REGEX);
       if (found) {
-        for (const u of found) {
-          if (!state.urls.includes(u)) state.urls.push(u);
+        let added = false;
+        for (const rawUrl of found) {
+          const cleanUrl = rawUrl.replace(/[),.;]+$/, '');
+          if (cleanUrl && !LOCAL_CALLBACK_REGEX.test(cleanUrl) && !state.urls.includes(cleanUrl)) {
+            state.urls.push(cleanUrl);
+            added = true;
+          }
         }
-        state.status = 'waiting_user';
+        if (added) {
+          state.status = 'waiting_user';
+        }
       }
     };
 

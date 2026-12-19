@@ -16,10 +16,17 @@ import { startDaemonServer } from './server/app.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
-const DATA_DIR = process.env.VM_SWARM_HOME ?? join(homedir(), '.vm-swarm');
+const DATA_DIR =
+  process.env.ISOMER_HOME ??
+  process.env.VM_SWARM_HOME ??
+  (existsSync(join(homedir(), '.isomer'))
+    ? join(homedir(), '.isomer')
+    : existsSync(join(homedir(), '.vm-swarm'))
+      ? join(homedir(), '.vm-swarm')
+      : join(homedir(), '.isomer'));
 const PID_FILE = join(DATA_DIR, 'daemon.pid');
-const HOST = process.env.VM_SWARM_HOST ?? DEFAULT_DAEMON_HOST;
-const PORT = Number(process.env.VM_SWARM_PORT ?? DEFAULT_DAEMON_PORT);
+const HOST = process.env.ISOMER_HOST ?? process.env.VM_SWARM_HOST ?? DEFAULT_DAEMON_HOST;
+const PORT = Number(process.env.ISOMER_PORT ?? process.env.VM_SWARM_PORT ?? DEFAULT_DAEMON_PORT);
 const DAEMON_URL = `http://${HOST}:${PORT}`;
 
 function getDashboardDistDir(): string {
@@ -56,7 +63,7 @@ async function ensureDaemonRunning(): Promise<void> {
     await new Promise((r) => setTimeout(r, 200));
     if (await isDaemonHealthy()) return;
   }
-  throw new Error(`Timed out waiting for vm-swarm daemon on ${DAEMON_URL}`);
+  throw new Error(`Timed out waiting for isomer daemon on ${DAEMON_URL}`);
 }
 
 async function main(): Promise<void> {
@@ -67,7 +74,7 @@ async function main(): Promise<void> {
     const sandbox = getFlagValue(args, '--sandbox');
     const workspace = getFlagValue(args, '--workspace');
     if (!sandbox || !workspace) {
-      console.error('Usage: vm-swarm bridge --sandbox <name> --workspace <path>');
+      console.error('Usage: isomer bridge --sandbox <name> --workspace <path>');
       process.exit(1);
     }
     await runVmBridgeStdio(sandbox, workspace);
@@ -77,7 +84,7 @@ async function main(): Promise<void> {
   if (subcommand === 'mcp') {
     if (process.env.VM_SWARM_WORKER === '1') {
       console.error(
-        'Recursive vm-swarm delegation is forbidden inside a delegated worker session.',
+        'Recursive isomer delegation is forbidden inside a delegated worker session.',
       );
       process.exit(1);
     }
@@ -91,15 +98,15 @@ async function main(): Promise<void> {
 
   if (subcommand === 'stop') {
     if (!existsSync(PID_FILE)) {
-      console.log('vm-swarm daemon is not running.');
+      console.log('isomer daemon is not running.');
       return;
     }
     const pid = Number(readFileSync(PID_FILE, 'utf8').trim());
     try {
       process.kill(pid, 'SIGTERM');
-      console.log(`Stopped vm-swarm daemon (PID ${pid}).`);
+      console.log(`Stopped isomer daemon (PID ${pid}).`);
     } catch {
-      console.log('vm-swarm daemon process already exited.');
+      console.log('isomer daemon process already exited.');
     }
     rmSync(PID_FILE, { force: true });
     return;
@@ -109,8 +116,8 @@ async function main(): Promise<void> {
     const healthy = await isDaemonHealthy();
     console.log(
       healthy
-        ? `vm-swarm daemon is running at ${DAEMON_URL}`
-        : `vm-swarm daemon is NOT running (${DAEMON_URL})`,
+        ? `isomer daemon is running at ${DAEMON_URL}`
+        : `isomer daemon is NOT running (${DAEMON_URL})`,
     );
     process.exit(healthy ? 0 : 1);
   }
@@ -119,7 +126,7 @@ async function main(): Promise<void> {
     const foreground = args.includes('--foreground') || args.includes('-f');
     if (!foreground) {
       await ensureDaemonRunning();
-      console.log(`vm-swarm daemon running at ${DAEMON_URL}`);
+      console.log(`isomer daemon running at ${DAEMON_URL}`);
       console.log(`Dashboard:  ${DAEMON_URL}`);
       console.log(`MCP (HTTP): ${DAEMON_URL}/mcp`);
       return;
@@ -134,7 +141,7 @@ async function main(): Promise<void> {
       cliEntryPath: __filename,
     });
     writeFileSync(PID_FILE, String(process.pid), 'utf8');
-    console.log(`vm-swarm daemon listening on http://${daemon.host}:${daemon.port}`);
+    console.log(`isomer daemon listening on http://${daemon.host}:${daemon.port}`);
 
     const shutdown = async () => {
       rmSync(PID_FILE, { force: true });
@@ -147,7 +154,7 @@ async function main(): Promise<void> {
   }
 
   console.error(`Unknown command: ${subcommand}`);
-  console.error('Usage: vm-swarm <start [--foreground] | stop | status | mcp | bridge>');
+  console.error('Usage: isomer <start [--foreground] | stop | status | mcp | bridge>');
   process.exit(1);
 }
 

@@ -133,13 +133,13 @@ export function createOrchestratorMcpServer(
   const assertNotWorker = () => {
     if (opts?.isWorkerContext || process.env.VM_SWARM_WORKER === '1') {
       throw new Error(
-        'Recursive vm-swarm delegation is forbidden inside a delegated worker session.',
+        'Recursive isomer delegation is forbidden inside a delegated worker session.',
       );
     }
   };
 
   const server = new McpServer({
-    name: 'vm-swarm',
+    name: 'isomer',
     version: '0.1.0',
   });
 

@@ -47,7 +47,9 @@ describe('CLI adapters lockdown and multi-account wiring', () => {
       expect(inv.args).toContain('--tools');
       expect(inv.args[inv.args.indexOf('--tools') + 1]).toBe('');
       expect(inv.args).toContain('--disallowedTools');
-      expect(inv.args[inv.args.indexOf('--disallowedTools') + 1]).toBe('mcp__vm-swarm__*');
+      expect(inv.args[inv.args.indexOf('--disallowedTools') + 1]).toBe(
+        'mcp__isomer__*,mcp__vm-swarm__*',
+      );
       expect(inv.args).not.toContain('--strict-mcp-config');
 
       const mcpCfgPath = inv.args[inv.args.indexOf('--mcp-config') + 1];
@@ -114,6 +116,7 @@ describe('CLI adapters lockdown and multi-account wiring', () => {
       expect(existsSync(join(dir, '.gemini', 'settings.json'))).toBe(true);
       const policy = readFileSync(inv.args[inv.args.indexOf('--policy') + 1], 'utf8');
       expect(policy).toContain('run_shell_command');
+      expect(policy).toContain('mcpName = "isomer"');
       expect(policy).toContain('mcpName = "vm-swarm"');
       expect(policy).toContain('mcpName = "vm_bridge"');
     } finally {
@@ -146,10 +149,37 @@ describe('CLI adapters lockdown and multi-account wiring', () => {
       expect(inv.args).toContain('--cd');
       expect(inv.args[inv.args.indexOf('--cd') + 1]).toBe(dir);
       expect(inv.args.some((a) => a.includes('mcp_servers.vm_bridge.command='))).toBe(true);
+      expect(inv.args).toContain('mcp_servers.isomer.enabled=false');
       expect(inv.args).toContain('mcp_servers.vm-swarm.enabled=false');
       expect(inv.env.CODEX_HOME).toBe(codexHome);
       expect(inv.env.VM_SWARM_WORKER).toBe('1');
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('configures Gemini OAuth login with oauth-personal settings, stdin consent, and clean env', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vm-swarm-gemini-oauth-'));
+    const prevKey = process.env.GEMINI_API_KEY;
+    const prevNoBrowser = process.env.NO_BROWSER;
+    process.env.GEMINI_API_KEY = 'stale-key';
+    process.env.NO_BROWSER = 'true';
+    try {
+      const cmd = getAdapter('gemini').buildOAuthLoginCommand('/usr/local/bin/gemini', dir);
+      const settingsPath = join(dir, '.gemini', 'settings.json');
+      expect(existsSync(settingsPath)).toBe(true);
+      const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
+      expect(settings.security?.auth?.selectedType).toBe('oauth-personal');
+      expect(cmd.env.GEMINI_CLI_HOME).toBe(dir);
+      expect(cmd.env.GEMINI_API_KEY).toBeUndefined();
+      expect(cmd.env.NO_BROWSER).toBeUndefined();
+      expect(cmd.args).toEqual(['-p', 'Reply with OK']);
+      expect(cmd.initialStdin).toBe('y\n');
+    } finally {
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+      if (prevNoBrowser === undefined) delete process.env.NO_BROWSER;
+      else process.env.NO_BROWSER = prevNoBrowser;
       rmSync(dir, { recursive: true, force: true });
     }
   });

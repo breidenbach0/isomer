@@ -41,7 +41,7 @@ export class ClaudeAdapter implements CliAdapter {
       '--tools',
       '',
       '--disallowedTools',
-      'mcp__vm-swarm__*',
+      'mcp__isomer__*,mcp__vm-swarm__*',
       '--mcp-config',
       mcpConfigPath,
       '--permission-mode',
@@ -128,13 +128,15 @@ export class ClaudeAdapter implements CliAdapter {
 
   buildOAuthLoginCommand(binaryPath: string, profileDir: string) {
     mkdirSync(profileDir, { recursive: true });
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      CLAUDE_CONFIG_DIR: profileDir,
+    };
+    delete env.ANTHROPIC_API_KEY;
     return {
       command: binaryPath,
       args: ['auth', 'login'],
-      env: {
-        ...process.env,
-        CLAUDE_CONFIG_DIR: profileDir,
-      },
+      env,
     };
   }
 }

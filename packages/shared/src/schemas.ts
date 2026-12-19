@@ -57,8 +57,30 @@ export const DelegateTaskSchema = z.object({
   async: z.boolean().optional().default(false),
 });
 
+export const TaskAttachmentSchema = z.object({
+  name: z.string().min(1).max(255),
+  content: z.string().max(2_000_000),
+  encoding: z.enum(['utf8', 'base64']).default('utf8'),
+  size: z.number().int().min(0).max(5_000_000),
+});
+
+export const ContinueTaskSchema = z.object({
+  prompt: z.string().trim().min(1, 'prompt is required').max(100_000),
+  async: z.boolean().optional().default(true),
+  attachments: z.array(TaskAttachmentSchema).max(10).optional(),
+});
+
+export const SandboxRuntimeSchema = z.enum(['container', 'microvm']);
+
+export const InstallRuntimeSchema = z.object({
+  runtime: SandboxRuntimeSchema,
+});
+
 export const UpdateSettingsSchema = z.object({
+  sandbox_runtime: SandboxRuntimeSchema.optional(),
   max_concurrent_vms: z.number().int().min(1).max(32).optional(),
+  vm_memory_mb: z.number().int().min(512).max(65536).optional(),
+  vm_cpus: z.number().int().min(1).max(32).optional(),
   default_timeout_sec: z.number().int().min(30).max(7200).optional(),
   default_create_worktree: z.boolean().optional(),
   default_auto_cleanup: z.boolean().optional(),
@@ -68,7 +90,10 @@ export const UpdateSettingsSchema = z.object({
 export const DEFAULT_DAEMON_PORT = 4317;
 export const DEFAULT_DAEMON_HOST = '127.0.0.1';
 export const DEFAULT_DAEMON_SETTINGS = {
-  max_concurrent_vms: 4,
+  sandbox_runtime: 'container' as const,
+  max_concurrent_vms: 2,
+  vm_memory_mb: 4096,
+  vm_cpus: 2,
   default_timeout_sec: 900,
   default_create_worktree: false,
   default_auto_cleanup: true,

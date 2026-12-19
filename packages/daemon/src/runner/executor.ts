@@ -6,8 +6,14 @@ import { join } from 'node:path';
 import type {
   DelegateTaskInput,
   ProviderId,
+  SandboxRuntime,
+  TaskAttachmentInput,
+  TaskFileContentResponse,
+  TaskFilesResponse,
   TaskLogEvent,
+  TaskProcessesResponse,
   TaskRecord,
+  TaskTreeResponse,
 } from '@vm-swarm/shared';
 import {
   getAdapter,
@@ -15,7 +21,11 @@ import {
   type CliInvocation,
 } from '../adapters/index.js';
 import type { StateStore } from '../db/store.js';
-import { SbxManager } from '../sbx/manager.js';
+import {
+  projectSandboxName,
+  SbxManager,
+  taskWorktreePathInVm,
+} from '../sbx/manager.js';
 import type { SecretVault } from '../vault/secrets.js';
 import { TaskScheduler } from './queue.js';
 
@@ -74,6 +84,10 @@ export class TaskExecutor extends EventEmitter {
   private readonly activeProcesses = new Map<string, ProcessHandle>();
   private readonly cancelledTasks = new Set<string>();
   private readonly completionWaiters = new Map<string, Promise<TaskRecord>>();
+  private readonly projectBootLocks = new Map<
+    string,
+    Promise<{ sandboxName: string; repoRootInVm: string; reused: boolean }>
+  >();
   private ttlTimer: NodeJS.Timeout | null = null;
 
   constructor(opts: TaskExecutorOptions) {
@@ -109,16 +123,73 @@ export class TaskExecutor extends EventEmitter {
   async reapExpiredSandboxes(): Promise<void> {
     const ttlMs = this.store.getSettings().vm_idle_ttl_sec * 1000;
     const now = Date.now();
+    const activeStatuses = new Set(['queued', 'provisioning', 'running', 'fetching']);
+    const bySandbox = new Map<string, TaskRecord[]>();
+
     for (const task of this.store.listActiveSandboxTasks()) {
-      if (
-        task.sandbox_name &&
-        task.finished_at &&
-        now - Date.parse(task.finished_at) > ttlMs
-      ) {
-        await this.sbx.removeSandbox(task.sandbox_name).catch(() => {});
-        this.store.updateTask(task.id, { sandbox_name: null });
-        this.log(task.id, 'system', `Removed idle MicroVM ${task.sandbox_name} (TTL expired)`);
+      if (!task.sandbox_name) continue;
+      const list = bySandbox.get(task.sandbox_name) ?? [];
+      list.push(task);
+      bySandbox.set(task.sandbox_name, list);
+    }
+
+    for (const [sandboxName, tasks] of bySandbox.entries()) {
+      if (tasks.some((t) => activeStatuses.has(t.status))) continue;
+      const latestFinish = tasks.reduce((max, t) => {
+        const ts = t.finished_at ? Date.parse(t.finished_at) : 0;
+        return Math.max(max, Number.isFinite(ts) ? ts : 0);
+      }, 0);
+      if (latestFinish > 0 && now - latestFinish > ttlMs) {
+        await this.sbx.removeSandbox(sandboxName).catch(() => {});
+        for (const t of tasks) {
+          this.store.updateTask(t.id, { sandbox_name: null });
+          this.log(t.id, 'system', `Removed idle project MicroVM ${sandboxName} (TTL expired)`);
+        }
       }
+    }
+  }
+
+  private hasOtherActiveTasksOnSandbox(sandboxName: string, excludeTaskId: string): boolean {
+    const activeStatuses = new Set(['queued', 'provisioning', 'running', 'fetching']);
+    return this.store
+      .listActiveSandboxTasks()
+      .some(
+        (t) =>
+          t.id !== excludeTaskId &&
+          t.sandbox_name === sandboxName &&
+          activeStatuses.has(t.status),
+      );
+  }
+
+  private async ensureProjectSandbox(
+    repoPath: string,
+    opts: { runtime: SandboxRuntime; offline: boolean; cpus: number; memoryMb: number },
+  ): Promise<{ sandboxName: string; repoRootInVm: string; reused: boolean }> {
+    const sandboxName = projectSandboxName(repoPath, opts.runtime);
+    const existingBoot = this.projectBootLocks.get(sandboxName);
+    if (existingBoot) {
+      const res = await existingBoot;
+      return { ...res, reused: true };
+    }
+
+    const bootPromise = (async () => {
+      const liveRoot = await this.sbx.probeSandboxRoot(sandboxName);
+      if (liveRoot) {
+        return { sandboxName, repoRootInVm: liveRoot, reused: true };
+      }
+      const created = await this.sbx.createCloneSandbox(sandboxName, repoPath, {
+        offline: opts.offline,
+        cpus: opts.cpus,
+        memoryMb: opts.memoryMb,
+      });
+      return { sandboxName, repoRootInVm: created.workspaceRoot, reused: false };
+    })();
+
+    this.projectBootLocks.set(sandboxName, bootPromise);
+    try {
+      return await bootPromise;
+    } finally {
+      this.projectBootLocks.delete(sandboxName);
     }
   }
 
@@ -158,7 +229,7 @@ export class TaskExecutor extends EventEmitter {
     const task = this.store.createTask({
       profile_id: profile.id,
       provider: profile.provider,
-      repo_path: input.repo_path,
+      repo_path: repoInfo.repoRoot,
       base_ref: input.base_ref ?? null,
       prompt: input.prompt,
       create_worktree: input.create_worktree ?? settings.default_create_worktree,
@@ -180,6 +251,7 @@ export class TaskExecutor extends EventEmitter {
       taskId: task.id,
       profileId: profile.id,
       profileMaxConcurrency: profile.max_concurrency,
+      projectKey: repoInfo.repoRoot,
       run: async () => {
         try {
           await this.executeTask(task.id, binaryPath, repoInfo.headSha);
@@ -197,10 +269,82 @@ export class TaskExecutor extends EventEmitter {
     return donePromise;
   }
 
+  async continueTask(
+    taskId: string,
+    prompt: string,
+    opts?: { async?: boolean; attachments?: TaskAttachmentInput[] },
+  ): Promise<TaskRecord> {
+    const task = this.store.getTask(taskId);
+    if (!task) {
+      throw new Error(`Unknown task_id: ${taskId}`);
+    }
+    if (['queued', 'provisioning', 'running', 'fetching'].includes(task.status)) {
+      throw new Error(`Task ${taskId} is currently ${task.status}; wait or kill VM before continuing.`);
+    }
+
+    const profile = this.store.getProfile(task.profile_id);
+    if (!profile) {
+      throw new Error(`Unknown profile_id: ${task.profile_id}`);
+    }
+
+    const binaryPath = await this.resolveBinary(profile.provider);
+    if (!binaryPath) {
+      throw new Error(
+        `CLI binary "${profile.provider}" is not installed or not on PATH on this host.`,
+      );
+    }
+
+    const repoInfo = await this.sbx.validateGitRepo(task.repo_path);
+    this.cancelledTasks.delete(taskId);
+
+    const attachmentSuffix =
+      opts?.attachments && opts.attachments.length > 0
+        ? `\n\n[Attached: ${opts.attachments.map((a) => a.name).join(', ')}]`
+        : '';
+    this.log(taskId, 'user', `${prompt}${attachmentSuffix}`);
+    const updated = this.store.updateTask(taskId, {
+      status: 'queued',
+      error: null,
+      finished_at: null,
+    })!;
+    this.emitTaskUpdate(updated);
+
+    let resolveDone!: (rec: TaskRecord) => void;
+    const donePromise = new Promise<TaskRecord>((r) => {
+      resolveDone = r;
+    });
+    this.completionWaiters.set(taskId, donePromise);
+
+    this.scheduler.enqueue({
+      taskId: task.id,
+      profileId: profile.id,
+      profileMaxConcurrency: profile.max_concurrency,
+      projectKey: repoInfo.repoRoot,
+      run: async () => {
+        try {
+          await this.executeTask(task.id, binaryPath, repoInfo.headSha, {
+            followUpPrompt: prompt,
+            attachments: opts?.attachments,
+          });
+        } finally {
+          const finalTask = this.store.getTask(task.id)!;
+          resolveDone(finalTask);
+          this.completionWaiters.delete(task.id);
+        }
+      },
+    });
+
+    if (opts?.async !== false) {
+      return this.store.getTask(task.id)!;
+    }
+    return donePromise;
+  }
+
   private async executeTask(
     taskId: string,
     binaryPath: string,
     hostHeadSha: string,
+    opts?: { followUpPrompt?: string; attachments?: TaskAttachmentInput[] },
   ): Promise<void> {
     if (this.cancelledTasks.has(taskId)) {
       return;
@@ -214,11 +358,15 @@ export class TaskExecutor extends EventEmitter {
       return;
     }
 
-    const shortId = task.id.replace(/^task_/, '');
-    const sandboxName = `vm-swarm-${shortId}`;
-    const branchName = `agent/${task.id}`;
+    const isFollowUp = Boolean(opts?.followUpPrompt);
+    const settings = this.store.getSettings();
+    const runtime: SandboxRuntime = settings.sandbox_runtime ?? 'container';
+    const runtimeLabel = runtime === 'container' ? 'container' : 'MicroVM';
+    const sandboxName = projectSandboxName(task.repo_path, runtime);
+    const branchName = task.branch_name ?? `agent/${task.id}`;
     const lockdownDir = join(this.dataDir, 'lockdown', task.id);
-    let sandboxCreated = false;
+    let repoRootInVm = '';
+    let taskWorkdir = '';
 
     try {
       mkdirSync(lockdownDir, { recursive: true });
@@ -226,30 +374,82 @@ export class TaskExecutor extends EventEmitter {
         this.store.updateTask(taskId, {
           status: 'provisioning',
           sandbox_name: sandboxName,
-          started_at: new Date().toISOString(),
+          started_at: task.started_at ?? new Date().toISOString(),
         }),
       );
-      this.log(taskId, 'system', `Creating isolated MicroVM "${sandboxName}" (--clone shell)...`);
 
-      const { workspaceRoot } = await this.sbx.createCloneSandbox(
-        sandboxName,
-        task.repo_path,
-        { offline: profile.offline },
-      );
-      sandboxCreated = true;
+      const ensured = await this.ensureProjectSandbox(task.repo_path, {
+        runtime,
+        offline: profile.offline,
+        cpus: settings.vm_cpus,
+        memoryMb: settings.vm_memory_mb,
+      });
+      repoRootInVm = ensured.repoRootInVm;
 
-      if (task.base_ref) {
-        this.log(taskId, 'system', `Checking out base_ref "${task.base_ref}" inside MicroVM`);
-        await this.sbx.checkoutBaseRef(sandboxName, workspaceRoot, task.base_ref);
+      if (ensured.reused) {
+        this.log(
+          taskId,
+          'system',
+          `Reusing shared project ${runtimeLabel} "${sandboxName}" (${settings.vm_memory_mb} MiB RAM, ${settings.vm_cpus} CPU)`,
+        );
+      } else {
+        this.log(
+          taskId,
+          'system',
+          `Created project ${runtimeLabel} "${sandboxName}" (${settings.vm_memory_mb} MiB RAM, ${settings.vm_cpus} CPU)`,
+        );
       }
 
-      if (task.include_uncommitted) {
+      const targetRef = isFollowUp ? (task.branch_name ?? task.base_ref) : task.base_ref;
+      taskWorkdir = await this.sbx.prepareTaskWorktree(
+        sandboxName,
+        repoRootInVm,
+        taskId,
+        branchName,
+        targetRef,
+      );
+      this.log(taskId, 'system', `Isolated task worktree at "${taskWorkdir}" (branch ${branchName})`);
+
+      if (!isFollowUp && task.include_uncommitted) {
         const patch = await this.sbx.getUncommittedDiff(task.repo_path);
         if (patch.trim()) {
-          this.log(taskId, 'system', 'Applying host uncommitted diff inside MicroVM');
-          await this.sbx.applyPatch(sandboxName, workspaceRoot, patch);
+          this.log(taskId, 'system', 'Applying host uncommitted diff inside task worktree');
+          await this.sbx.applyPatch(sandboxName, taskWorkdir, patch);
         }
       }
+
+      const uploadedPaths: string[] = [];
+      if (opts?.attachments && opts.attachments.length > 0) {
+        for (const att of opts.attachments) {
+          const safeName = att.name.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 120) || 'file';
+          const destRel = `.isomer-uploads/${safeName}`;
+          const b64 =
+            att.encoding === 'base64'
+              ? att.content
+              : Buffer.from(att.content, 'utf8').toString('base64');
+          await this.sbx
+            .execInSandbox(
+              sandboxName,
+              `mkdir -p .isomer-uploads && base64 -d > '${destRel}'`,
+              { workdir: taskWorkdir, stdin: b64, timeoutMs: 20_000 },
+            )
+            .catch(() => {});
+          uploadedPaths.push(destRel);
+        }
+      }
+
+      const effectivePrompt = isFollowUp
+        ? [
+            `Original task:\n${task.prompt}`,
+            task.summary ? `Previous summary:\n${task.summary}` : null,
+            uploadedPaths.length > 0
+              ? `Attached files uploaded into workspace:\n${uploadedPaths.map((p) => `- ${p}`).join('\n')}`
+              : null,
+            `Follow-up instruction from user:\n${opts!.followUpPrompt}`,
+          ]
+            .filter(Boolean)
+            .join('\n\n')
+        : task.prompt;
 
       const apiKey =
         profile.auth_mode === 'api_key' ? await this.vault.getSecret(profile.id) : null;
@@ -257,9 +457,9 @@ export class TaskExecutor extends EventEmitter {
       const invocation = adapter.buildInvocation({
         profile,
         taskId,
-        prompt: task.prompt,
+        prompt: effectivePrompt,
         sandboxName,
-        workspaceRoot,
+        workspaceRoot: taskWorkdir,
         lockdownDir,
         nodeBin: this.nodeBin,
         bridgeEntryScript: this.bridgeEntryScript,
@@ -337,11 +537,11 @@ export class TaskExecutor extends EventEmitter {
       this.emitTaskUpdate(this.store.updateTask(taskId, { status: 'fetching' }));
       const autoCommitted = await this.sbx.autoCommitIfDirty(
         sandboxName,
-        workspaceRoot,
+        taskWorkdir,
         taskId,
       );
       if (autoCommitted) {
-        this.log(taskId, 'system', 'Auto-committed uncommitted edits inside MicroVM');
+        this.log(taskId, 'system', 'Auto-committed uncommitted edits inside task worktree');
       }
 
       const fetchBase = task.base_ref ?? hostHeadSha;
@@ -350,6 +550,7 @@ export class TaskExecutor extends EventEmitter {
         task.repo_path,
         branchName,
         fetchBase,
+        `refs/heads/${branchName}`,
       );
       this.log(
         taskId,
@@ -363,12 +564,13 @@ export class TaskExecutor extends EventEmitter {
         this.log(taskId, 'system', `Created host worktree at ${worktreePath}`);
       }
 
-      let finalSandboxName: string | null = sandboxName;
-      if (task.auto_cleanup) {
-        await this.sbx.removeSandbox(sandboxName).catch(() => {});
-        sandboxCreated = false;
-        finalSandboxName = null;
-        this.log(taskId, 'system', `Cleaned up MicroVM "${sandboxName}"`);
+      if (task.auto_cleanup && repoRootInVm) {
+        await this.sbx.removeTaskWorktree(sandboxName, repoRootInVm, taskId);
+        this.log(
+          taskId,
+          'system',
+          `Cleaned up task worktree (shared project MicroVM "${sandboxName}" stays warm until idle TTL)`,
+        );
       }
 
       const summary =
@@ -379,7 +581,7 @@ export class TaskExecutor extends EventEmitter {
       this.emitTaskUpdate(
         this.store.updateTask(taskId, {
           status: 'completed',
-          sandbox_name: finalSandboxName,
+          sandbox_name: sandboxName,
           branch_name: branchName,
           worktree_path: worktreePath,
           summary,
@@ -393,9 +595,8 @@ export class TaskExecutor extends EventEmitter {
       if (!this.cancelledTasks.has(taskId)) {
         this.failTask(taskId, msg);
       }
-      if (sandboxCreated) {
-        await this.sbx.removeSandbox(sandboxName).catch(() => {});
-        this.store.updateTask(taskId, { sandbox_name: null });
+      if (repoRootInVm && taskWorkdir) {
+        await this.sbx.removeTaskWorktree(sandboxName, repoRootInVm, taskId);
       }
     } finally {
       this.activeProcesses.delete(taskId);
@@ -427,14 +628,28 @@ export class TaskExecutor extends EventEmitter {
       setTimeout(() => proc.kill('SIGKILL'), 2000).unref();
     }
 
+    let sandboxRemoved = false;
     if (task.sandbox_name) {
-      await this.sbx.removeSandbox(task.sandbox_name).catch(() => {});
+      const repoRoot = await this.sbx.probeSandboxRoot(task.sandbox_name);
+      if (repoRoot) {
+        await this.sbx.removeTaskWorktree(task.sandbox_name, repoRoot, taskId);
+      }
+      if (!this.hasOtherActiveTasksOnSandbox(task.sandbox_name, taskId)) {
+        await this.sbx.removeSandbox(task.sandbox_name).catch(() => {});
+        sandboxRemoved = true;
+      }
     }
 
-    this.log(taskId, 'system', 'Task cancelled');
+    this.log(
+      taskId,
+      'system',
+      sandboxRemoved
+        ? 'Task cancelled and project MicroVM removed'
+        : 'Task cancelled (shared project MicroVM kept alive for sibling tasks)',
+    );
     const updated = this.store.updateTask(taskId, {
       status: 'cancelled',
-      sandbox_name: null,
+      sandbox_name: sandboxRemoved ? null : task.sandbox_name,
       finished_at: new Date().toISOString(),
     })!;
     this.emitTaskUpdate(updated);
@@ -463,14 +678,22 @@ export class TaskExecutor extends EventEmitter {
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Unknown task_id: ${taskId}`);
 
+    let sandboxRemoved = false;
     if (task.sandbox_name) {
-      await this.sbx.removeSandbox(task.sandbox_name).catch(() => {});
+      const repoRoot = await this.sbx.probeSandboxRoot(task.sandbox_name);
+      if (repoRoot) {
+        await this.sbx.removeTaskWorktree(task.sandbox_name, repoRoot, taskId);
+      }
+      if (!this.hasOtherActiveTasksOnSandbox(task.sandbox_name, taskId)) {
+        await this.sbx.removeSandbox(task.sandbox_name).catch(() => {});
+        sandboxRemoved = true;
+      }
     }
     if (task.worktree_path) {
       await this.sbx.removeWorktree(task.repo_path, task.worktree_path).catch(() => {});
     }
     const updated = this.store.updateTask(task.id, {
-      sandbox_name: null,
+      sandbox_name: sandboxRemoved ? null : task.sandbox_name,
       worktree_path: null,
     })!;
     this.emitTaskUpdate(updated);
@@ -486,5 +709,99 @@ export class TaskExecutor extends EventEmitter {
       task.base_ref ?? 'HEAD',
       task.branch_name,
     );
+  }
+
+  async getTaskFiles(taskId: string): Promise<TaskFilesResponse> {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Unknown task_id: ${taskId}`);
+
+    if (task.sandbox_name) {
+      const liveFiles = await this.sbx
+        .getSandboxFiles(task.sandbox_name, taskWorktreePathInVm(taskId))
+        .catch(() => null);
+      if (liveFiles !== null) {
+        return { task_id: taskId, source: 'sandbox', files: liveFiles };
+      }
+    }
+
+    if (task.branch_name) {
+      const branchFiles = await this.sbx
+        .getBranchFiles(task.repo_path, task.base_ref ?? 'HEAD', task.branch_name)
+        .catch(() => []);
+      return { task_id: taskId, source: 'branch', files: branchFiles };
+    }
+
+    return { task_id: taskId, source: 'none', files: [] };
+  }
+
+  async getTaskTree(taskId: string): Promise<TaskTreeResponse> {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Unknown task_id: ${taskId}`);
+
+    if (task.sandbox_name) {
+      const liveTree = await this.sbx
+        .listSandboxTree(task.sandbox_name, taskWorktreePathInVm(taskId))
+        .catch(() => null);
+      if (liveTree !== null) {
+        return { task_id: taskId, source: 'sandbox', files: liveTree };
+      }
+    }
+
+    const repoTree = await this.sbx.listHostRepoTree(task.repo_path, task.branch_name);
+    if (repoTree.length > 0) {
+      return { task_id: taskId, source: 'repo', files: repoTree };
+    }
+    return { task_id: taskId, source: 'none', files: [] };
+  }
+
+  async getTaskFileContent(taskId: string, relPath: string): Promise<TaskFileContentResponse> {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Unknown task_id: ${taskId}`);
+
+    if (task.sandbox_name) {
+      const liveContent = await this.sbx
+        .readSandboxFile(task.sandbox_name, relPath, taskWorktreePathInVm(taskId))
+        .catch(() => null);
+      if (liveContent !== null) {
+        return { task_id: taskId, path: relPath, content: liveContent };
+      }
+    }
+
+    const content = await this.sbx.readHostRepoFile(task.repo_path, relPath, task.branch_name);
+    return { task_id: taskId, path: relPath, content };
+  }
+
+  async getTaskProcesses(taskId: string): Promise<TaskProcessesResponse> {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Unknown task_id: ${taskId}`);
+
+    if (!task.sandbox_name) {
+      return {
+        task_id: taskId,
+        sandbox_name: null,
+        sandbox_alive: false,
+        processes: [],
+      };
+    }
+
+    const res = await this.sbx
+      .listSandboxProcesses(task.sandbox_name)
+      .catch(() => ({ alive: false, processes: [] }));
+    return {
+      task_id: taskId,
+      sandbox_name: task.sandbox_name,
+      sandbox_alive: res.alive,
+      processes: res.processes,
+    };
+  }
+
+  async killTaskProcess(taskId: string, pid: number): Promise<void> {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Unknown task_id: ${taskId}`);
+    if (!task.sandbox_name) {
+      throw new Error(`Task ${taskId} has no live MicroVM.`);
+    }
+    await this.sbx.killSandboxProcess(task.sandbox_name, pid);
+    this.log(taskId, 'system', `Sent SIGTERM to PID ${pid} in MicroVM "${task.sandbox_name}"`);
   }
 }

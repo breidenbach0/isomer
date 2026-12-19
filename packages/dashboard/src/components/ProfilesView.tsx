@@ -1,12 +1,9 @@
 import { useEffect, useState } from 'react';
-import type {
-  AuthMode,
-  DetectedCli,
-  OAuthSessionState,
-  Profile,
-  ProviderId,
-} from '@vm-swarm/shared';
+import { ExternalLink, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import type { DetectedCli, OAuthSessionState, Profile } from '@vm-swarm/shared';
 import { api } from '../api';
+import { AddProviderModal } from './AddProviderModal';
+import { ProviderLogo } from './ProviderLogo';
 
 interface Props {
   profiles: Profile[];
@@ -14,19 +11,21 @@ interface Props {
   onRefresh: () => Promise<void>;
 }
 
+function logoKeyForProfile(p: Profile): string {
+  if (p.name.toLowerCase().includes('antigravity')) return 'antigravity';
+  if (p.provider === 'codex') return 'chatgpt';
+  return p.provider;
+}
+
+function cleanProviderName(name: string): string {
+  return name.replace(/\s*\(Host Default\)\s*/i, '').trim() || name;
+}
+
 export function ProfilesView({ profiles, detectedClis, onRefresh }: Props) {
-  const [name, setName] = useState('');
-  const [provider, setProvider] = useState<ProviderId>('claude');
-  const [authMode, setAuthMode] = useState<AuthMode>('host_default');
-  const [model, setModel] = useState('');
-  const [routingHint, setRoutingHint] = useState('');
-  const [apiKey, setApiKey] = useState('');
-  const [inheritPlugins, setInheritPlugins] = useState(true);
-  const [offline, setOffline] = useState(false);
-  const [maxConcurrency, setMaxConcurrency] = useState(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [oauthModal, setOauthModal] = useState<OAuthSessionState | null>(null);
+  const [addModalOpen, setAddModalOpen] = useState(false);
 
   useEffect(() => {
     if (!oauthModal || oauthModal.status === 'completed' || oauthModal.status === 'failed') {
@@ -42,7 +41,7 @@ export function ProfilesView({ profiles, detectedClis, onRefresh }: Props) {
           }
         }
       } catch {
-        // ignore poll glitch
+        // ignore
       }
     }, 1500);
     return () => clearInterval(timer);
@@ -54,34 +53,6 @@ export function ProfilesView({ profiles, detectedClis, onRefresh }: Props) {
     try {
       await api.importHostProfiles();
       await onRefresh();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleCreate(e: React.FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      await api.createProfile({
-        name,
-        provider,
-        auth_mode: authMode,
-        model: model.trim() || null,
-        routing_hint: routingHint.trim(),
-        inherit_host_plugins: inheritPlugins,
-        max_concurrency: maxConcurrency,
-        offline,
-        api_key: authMode === 'api_key' ? apiKey.trim() : undefined,
-      });
-      setName('');
-      setModel('');
-      setRoutingHint('');
-      setApiKey('');
-      await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -89,16 +60,11 @@ export function ProfilesView({ profiles, detectedClis, onRefresh }: Props) {
     }
   }
 
-  async function togglePlugins(p: Profile) {
-    await api.updateProfile(p.id, { inherit_host_plugins: !p.inherit_host_plugins });
-    await onRefresh();
-  }
-
   async function handleStartOAuth(profileId: string) {
     setError(null);
     try {
-      const state = await api.startOAuth(profileId);
-      setOauthModal(state);
+      const res = await api.startOAuth(profileId);
+      setOauthModal(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -110,223 +76,142 @@ export function ProfilesView({ profiles, detectedClis, onRefresh }: Props) {
   }
 
   return (
-    <div className="grid-2">
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h2>Connected Accounts &amp; Profiles</h2>
-            <p className="muted">
-              Pool your Claude, Codex &amp; Gemini subscriptions or API keys. Host plugins stay active while code runs in isolated MicroVMs.
-            </p>
-          </div>
-          <button className="btn btn-primary" onClick={handleImportHost} disabled={busy}>
-            Auto-Import Host CLIs
+    <div className="max-w-4xl w-full space-y-4">
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void handleImportHost()}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#111114] border border-white/[0.09] text-zinc-300 hover:border-white/[0.2] cursor-pointer"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+          Import Host
+        </button>
+        <button
+          type="button"
+          onClick={() => setAddModalOpen(true)}
+          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-100 text-zinc-950 hover:bg-white cursor-pointer"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          Add Provider
+        </button>
+      </div>
+
+      {error && (
+        <div className="px-4 py-2.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-300">
+          {error}
+        </div>
+      )}
+
+      {profiles.length === 0 ? (
+        <div className="rounded-2xl bg-[#111114] border border-white/[0.08] p-8 text-center space-y-3">
+          <p className="text-xs text-zinc-400">No providers connected</p>
+          <button
+            type="button"
+            onClick={() => setAddModalOpen(true)}
+            className="px-4 py-2 rounded-lg text-xs font-medium bg-zinc-100 text-zinc-950 hover:bg-white cursor-pointer"
+          >
+            Connect a subscription
           </button>
         </div>
-
-        <div className="cli-strip">
-          {detectedClis.map((cli) => (
-            <div key={cli.provider} className="cli-chip">
-              <span className={`dot ${cli.binary_path ? 'dot-green' : 'dot-red'}`} />
-              <strong>{cli.provider}</strong>
-              <span className="muted">
-                {cli.binary_path ? cli.version ?? 'installed' : 'not found'}
-              </span>
-            </div>
-          ))}
-        </div>
-
-        {error && <div className="alert-error">{error}</div>}
-
-        <div className="profile-list">
-          {profiles.length === 0 && (
-            <div className="empty-state">
-              No profiles yet. Click <strong>Auto-Import Host CLIs</strong> to connect your already-logged-in subscriptions in one click.
-            </div>
-          )}
+      ) : (
+        <div className="rounded-2xl bg-[#111114] border border-white/[0.08] overflow-hidden divide-y divide-white/[0.06]">
           {profiles.map((p) => (
-            <div key={p.id} className="profile-item">
-              <div className="profile-top">
-                <div>
-                  <div className="profile-title">
-                    <span className="provider-tag">{p.provider}</span>
-                    <strong>{p.name}</strong>
-                    <span className={`badge badge-${p.auth_status}`}>{p.auth_status}</span>
-                  </div>
-                  <div className="profile-meta">
-                    <code>{p.id}</code> · mode: <strong>{p.auth_mode}</strong>
-                    {p.model && (
-                      <>
-                        {' '}
-                        · model: <code>{p.model}</code>
-                      </>
-                    )}{' '}
-                    · max parallel: <strong>{p.max_concurrency}</strong>
-                    {p.offline && ' · offline VM'}
-                  </div>
-                  {p.routing_hint && <div className="hint-text">{p.routing_hint}</div>}
+            <div
+              key={p.id}
+              className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition-colors"
+            >
+              <div className="flex items-center gap-3 min-w-0 flex-1">
+                <div className="w-8 h-8 rounded-lg bg-[#09090b] border border-white/[0.08] flex items-center justify-center shrink-0">
+                  <ProviderLogo id={logoKeyForProfile(p)} name={p.name} size={18} />
                 </div>
-                <div className="profile-actions">
+                <span className="text-sm font-medium text-zinc-100 truncate">
+                  {cleanProviderName(p.name)}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {p.auth_status !== 'connected' && p.auth_mode === 'oauth_profile' && (
                   <button
-                    className={`btn btn-sm ${p.inherit_host_plugins ? 'btn-accent' : ''}`}
-                    onClick={() => togglePlugins(p)}
-                    title="Toggle host plugin & extension inheritance for this profile"
+                    type="button"
+                    onClick={() => void handleStartOAuth(p.id)}
+                    className="px-2.5 py-1 rounded-lg text-xs font-medium bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 hover:bg-indigo-500/25 cursor-pointer"
                   >
-                    Host Plugins: {p.inherit_host_plugins ? 'ON' : 'OFF'}
+                    Sign in
                   </button>
-                  {p.auth_mode === 'oauth_profile' && (
-                    <button
-                      className="btn btn-sm btn-primary"
-                      onClick={() => handleStartOAuth(p.id)}
-                    >
-                      OAuth Login
-                    </button>
-                  )}
-                  <button className="btn btn-sm btn-danger" onClick={() => handleDelete(p.id)}>
-                    Delete
-                  </button>
-                </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleDelete(p.id)}
+                  className="p-1.5 rounded-lg text-zinc-500 hover:text-red-400 hover:bg-white/[0.04] cursor-pointer"
+                  title="Remove provider"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
               </div>
             </div>
           ))}
         </div>
-      </section>
-
-      <section className="card">
-        <h2>Add Account / Profile</h2>
-        <p className="muted">
-          Add your host subscription, a secondary isolated OAuth account, or a Keychain-encrypted API key.
-        </p>
-
-        <form onSubmit={handleCreate} className="form">
-          <label>
-            Profile Name
-            <input
-              required
-              placeholder="e.g. Gemini Ultra + Workspace Plugins"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
-          </label>
-
-          <div className="form-row">
-            <label>
-              Provider CLI
-              <select
-                value={provider}
-                onChange={(e) => setProvider(e.target.value as ProviderId)}
-              >
-                <option value="claude">Claude Code</option>
-                <option value="codex">OpenAI Codex</option>
-                <option value="gemini">Gemini CLI</option>
-              </select>
-            </label>
-
-            <label>
-              Auth Mode
-              <select
-                value={authMode}
-                onChange={(e) => setAuthMode(e.target.value as AuthMode)}
-              >
-                <option value="host_default">Host Default Subscription</option>
-                <option value="oauth_profile">Isolated OAuth Account (Multi-Sub)</option>
-                <option value="api_key">API Key (Keychain Vault)</option>
-              </select>
-            </label>
-          </div>
-
-          {authMode === 'api_key' && (
-            <label>
-              API Key (stored in macOS Keychain, never plaintext)
-              <input
-                type="password"
-                required
-                placeholder="sk-..."
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-              />
-            </label>
-          )}
-
-          <div className="form-row">
-            <label>
-              Default Model (optional)
-              <input
-                placeholder="e.g. opus, o3, gemini-2.5-pro"
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-              />
-            </label>
-            <label>
-              Max Parallel Tasks
-              <input
-                type="number"
-                min={1}
-                max={16}
-                value={maxConcurrency}
-                onChange={(e) => setMaxConcurrency(Number(e.target.value))}
-              />
-            </label>
-          </div>
-
-          <label>
-            Orchestrator Routing Hint
-            <textarea
-              rows={2}
-              placeholder="Describe when Claude Code should pick this agent (e.g. backend refactors, deep code reviews, UI tasks)..."
-              value={routingHint}
-              onChange={(e) => setRoutingHint(e.target.value)}
-            />
-          </label>
-
-          <div className="checkbox-row">
-            <label className="checkbox">
-              <input
-                type="checkbox"
-                checked={inheritPlugins}
-                onChange={(e) => setInheritPlugins(e.target.checked)}
-              />
-              Inherit Host Plugins &amp; Extensions (vm-swarm recursion always blocked)
-            </label>
-            <label className="checkbox">
-              <input
-                type="checkbox"
-                checked={offline}
-                onChange={(e) => setOffline(e.target.checked)}
-              />
-              Offline MicroVM (deny outbound VM network)
-            </label>
-          </div>
-
-          <button className="btn btn-primary" type="submit" disabled={busy}>
-            Add Profile
-          </button>
-        </form>
-      </section>
+      )}
 
       {oauthModal && (
-        <div className="modal-backdrop" onClick={() => setOauthModal(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h3>OAuth Login ({oauthModal.provider})</h3>
-            <p className="muted">
-              Status: <strong>{oauthModal.status}</strong>
-            </p>
-            {oauthModal.urls.length > 0 && (
-              <div className="oauth-urls">
-                {oauthModal.urls.map((u) => (
-                  <a key={u} href={u} target="_blank" rel="noreferrer" className="btn btn-primary">
-                    Open Login URL in Browser
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setOauthModal(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-[#111114] border border-white/[0.1] shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between">
+              <span className="text-sm font-semibold text-zinc-100">
+                OAuth Login ({oauthModal.provider})
+              </span>
+              <button
+                type="button"
+                onClick={() => setOauthModal(null)}
+                className="text-zinc-500 hover:text-zinc-200 p-1 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3">
+              <div className="text-xs text-zinc-400">
+                Status: <strong className="text-zinc-100">{oauthModal.status}</strong>
+              </div>
+              {oauthModal.urls
+                .filter((u) => !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(u))
+                .slice(0, 1)
+                .map((u) => (
+                  <a
+                    key={u}
+                    href={u}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="w-full py-2 px-3 rounded-xl bg-indigo-500 text-white text-xs font-medium flex items-center justify-center gap-2 hover:bg-indigo-400"
+                  >
+                    <span>Open Login</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 ))}
-              </div>
-            )}
-            <pre className="log-box">{oauthModal.output || 'Waiting for CLI login prompt...'}</pre>
-            {oauthModal.error && <div className="alert-error">{oauthModal.error}</div>}
-            <button className="btn" onClick={() => setOauthModal(null)}>
-              Close
-            </button>
+              <pre className="p-3 rounded-xl bg-[#09090b] border border-white/[0.07] text-xs font-mono text-zinc-300 max-h-48 overflow-y-auto whitespace-pre-wrap">
+                {oauthModal.output || 'Waiting for login URL...'}
+              </pre>
+              {oauthModal.error && (
+                <div className="text-xs text-red-400">{oauthModal.error}</div>
+              )}
+            </div>
           </div>
         </div>
+      )}
+
+      {addModalOpen && (
+        <AddProviderModal
+          profiles={profiles}
+          detectedClis={detectedClis}
+          onRefresh={onRefresh}
+          onClose={() => setAddModalOpen(false)}
+        />
       )}
     </div>
   );

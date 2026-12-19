@@ -1,25 +1,35 @@
 export interface ConnectSnippets {
   daemon_url: string;
+  local_mcp_url: string;
+  mcp_https_url: string | null;
   mcp_http_url: string;
+  oauth_issuer_url: string;
+  is_https: boolean;
   claude_add_stdio: string;
   claude_add_http: string;
   codex_add_stdio: string;
   mcp_json_config: string;
   orchestrator_system_prompt: string;
+  gemini_chat_prompt: string;
 }
 
 export function buildConnectSnippets(
   host: string,
   port: number,
   cliEntryPath: string,
+  publicHttpsBase?: string | null,
 ): ConnectSnippets {
-  const daemonUrl = `http://${host}:${port}`;
-  const mcpHttpUrl = `${daemonUrl}/mcp`;
+  const localBase = `http://${host}:${port}`;
+  const localMcpUrl = `${localBase}/mcp`;
+  const cleanHttpsBase = publicHttpsBase ? publicHttpsBase.replace(/\/+$/, '') : null;
+  const mcpHttpsUrl = cleanHttpsBase ? `${cleanHttpsBase}/mcp` : null;
+  const activeBase = cleanHttpsBase ?? localBase;
+  const activeMcpUrl = mcpHttpsUrl ?? localMcpUrl;
 
   const mcpJson = JSON.stringify(
     {
       mcpServers: {
-        'vm-swarm': {
+        isomer: {
           command: 'node',
           args: [cliEntryPath, 'mcp'],
         },
@@ -29,25 +39,40 @@ export function buildConnectSnippets(
     2,
   );
 
-  const systemPrompt = `# Multi-Agent MicroVM Orchestrator (vm-swarm)
+  const systemPrompt = `# Multi-Agent Sandbox Orchestrator (Isomer)
 
-You are the lead Orchestrator for this repository. You have access to the \`vm-swarm\` MCP server, which runs other configured AI coding subscriptions (Claude, Codex, Gemini, API keys) with their host plugins while isolating all code edits, builds, and shell commands inside disposable Docker MicroVMs (\`sbx --clone\`).
+You are the lead Orchestrator for this repository. You have access to the \`isomer\` MCP connector, which runs configured AI coding subscriptions (Claude, Codex, Gemini, API keys) with their host plugins while isolating code edits, builds, and shell commands inside lightweight project containers or MicroVMs.
 
 ## Delegation Workflow
-1. Call \`list_profiles\` first to see available agent profiles, providers, models, and routing hints.
-2. For independent sub-tasks, fan out in parallel by calling \`delegate_task\` with \`async: true\` across different profiles (e.g., backend task to Codex, frontend/research task to Gemini, review/refactor to Claude).
+1. Call \`list_profiles\` first to see available agent profiles, providers, and routing hints.
+2. For independent sub-tasks, fan out in parallel by calling \`delegate_task\` with \`async: true\` across different profiles.
 3. Poll progress with \`get_task_status\` and retrieve finished results with \`get_task_result\`.
 4. Each completed task returns a host Git branch \`agent/<task-id>\`, commit list, and diff stat — never mutating your active working tree directly.
-5. Review the diff (or call \`create_worktree\` if you want to inspect files directly), then merge/cherry-pick the branch yourself when satisfied, and call \`cleanup_task\` to tidy up temporary worktrees or MicroVMs.
-6. For follow-up iterations on an agent's branch, start a new \`delegate_task\` with \`base_ref: "agent/<task-id>"\`.`;
+5. Review the diff (or call \`create_worktree\`), merge/cherry-pick when satisfied, and call \`cleanup_task\` when done.`;
+
+  const geminiChatPrompt = `Connect to my Isomer MCP connector and use it to orchestrate coding tasks across isolated project sandboxes.
+
+Connector URL: ${activeMcpUrl}
+Auth: OAuth 2.1 (discovery at ${activeBase}/.well-known/oauth-authorization-server)
+
+Workflow:
+1. Call \`list_profiles\` to inspect my connected subscriptions and API keys.
+2. Delegate independent tasks with \`delegate_task\` (\`async: true\`).
+3. Monitor via \`get_task_status\` and collect diffs/commits via \`get_task_result\`.
+4. Never edit my active checkout directly when delegating — work stays on \`agent/<task-id>\` branches.`;
 
   return {
-    daemon_url: daemonUrl,
-    mcp_http_url: mcpHttpUrl,
-    claude_add_stdio: `claude mcp add vm-swarm -- node "${cliEntryPath}" mcp`,
-    claude_add_http: `claude mcp add --transport http vm-swarm "${mcpHttpUrl}"`,
-    codex_add_stdio: `codex mcp add vm-swarm -- node "${cliEntryPath}" mcp`,
+    daemon_url: localBase,
+    local_mcp_url: localMcpUrl,
+    mcp_https_url: mcpHttpsUrl,
+    mcp_http_url: activeMcpUrl,
+    oauth_issuer_url: activeBase,
+    is_https: Boolean(cleanHttpsBase),
+    claude_add_stdio: `claude mcp add isomer -- node "${cliEntryPath}" mcp`,
+    claude_add_http: `claude mcp add --transport http isomer "${activeMcpUrl}"`,
+    codex_add_stdio: `codex mcp add isomer -- node "${cliEntryPath}" mcp`,
     mcp_json_config: mcpJson,
     orchestrator_system_prompt: systemPrompt,
+    gemini_chat_prompt: geminiChatPrompt,
   };
 }

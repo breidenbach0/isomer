@@ -59,5 +59,12 @@ describe('shared schemas', () => {
   it('validates UpdateSettingsSchema bounds', () => {
     expect(UpdateSettingsSchema.safeParse({ max_concurrent_vms: 0 }).success).toBe(false);
     expect(UpdateSettingsSchema.safeParse({ max_concurrent_vms: 6 }).success).toBe(true);
+    expect(UpdateSettingsSchema.safeParse({ vm_memory_mb: 256 }).success).toBe(false);
+    expect(UpdateSettingsSchema.safeParse({ vm_memory_mb: 3072 }).success).toBe(true);
+    expect(UpdateSettingsSchema.safeParse({ vm_cpus: 0 }).success).toBe(false);
+    expect(UpdateSettingsSchema.safeParse({ vm_cpus: 4 }).success).toBe(true);
+    expect(UpdateSettingsSchema.safeParse({ sandbox_runtime: 'container' }).success).toBe(true);
+    expect(UpdateSettingsSchema.safeParse({ sandbox_runtime: 'microvm' }).success).toBe(true);
+    expect(UpdateSettingsSchema.safeParse({ sandbox_runtime: 'wsl' }).success).toBe(false);
   });
 });

@@ -34,7 +34,7 @@ export interface CliAdapter {
   buildOAuthLoginCommand(
     binaryPath: string,
     profileDir: string,
-  ): { command: string; args: string[]; env: NodeJS.ProcessEnv };
+  ): { command: string; args: string[]; env: NodeJS.ProcessEnv; initialStdin?: string };
 }
 
 export function buildWorkerPrompt(

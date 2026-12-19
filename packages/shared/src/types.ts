@@ -93,16 +93,112 @@ export interface TaskLogEvent {
   id?: number;
   task_id: string;
   timestamp: string;
-  stream: 'system' | 'stdout' | 'stderr' | 'tool';
+  stream: 'system' | 'stdout' | 'stderr' | 'tool' | 'user';
   message: string;
 }
 
+export interface TaskAttachmentInput {
+  name: string;
+  content: string;
+  encoding: 'utf8' | 'base64';
+  size: number;
+}
+
+export interface ContinueTaskInput {
+  prompt: string;
+  async?: boolean;
+  attachments?: TaskAttachmentInput[];
+}
+
+export interface TaskTreeResponse {
+  task_id: string;
+  source: 'sandbox' | 'repo' | 'none';
+  files: string[];
+}
+
+export interface TaskFileContentResponse {
+  task_id: string;
+  path: string;
+  content: string;
+}
+
+export interface TaskFileEntry {
+  path: string;
+  status: 'added' | 'modified' | 'deleted' | 'untracked';
+  additions: number;
+  deletions: number;
+  diff: string;
+}
+
+export interface TaskFilesResponse {
+  task_id: string;
+  source: 'sandbox' | 'branch' | 'none';
+  files: TaskFileEntry[];
+}
+
+export interface SandboxProcessInfo {
+  pid: number;
+  cpu: string;
+  mem: string;
+  state: string;
+  command: string;
+  args: string;
+}
+
+export interface TaskProcessesResponse {
+  task_id: string;
+  sandbox_name: string | null;
+  sandbox_alive: boolean;
+  processes: SandboxProcessInfo[];
+}
+
+export type SandboxRuntime = 'container' | 'microvm';
+
 export interface DaemonSettings {
+  sandbox_runtime: SandboxRuntime;
   max_concurrent_vms: number;
+  vm_memory_mb: number;
+  vm_cpus: number;
   default_timeout_sec: number;
   default_create_worktree: boolean;
   default_auto_cleanup: boolean;
   vm_idle_ttl_sec: number;
+}
+
+export interface RuntimeStatusInfo {
+  runtime: SandboxRuntime;
+  status: 'ready' | 'installed_stopped' | 'missing';
+  binary_path: string | null;
+  version: string | null;
+  engine: string | null;
+  install_hint: string;
+}
+
+export interface RuntimesResponse {
+  brew_available: boolean;
+  container: RuntimeStatusInfo;
+  microvm: RuntimeStatusInfo;
+}
+
+export interface RuntimeInstallState {
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  runtime: SandboxRuntime | null;
+  action: string;
+  output: string;
+  error?: string;
+}
+
+export interface SystemResourcesInfo {
+  total_cpus: number;
+  total_memory_mb: number;
+  free_memory_mb: number;
+  platform: string;
+  arch: string;
+  recommended: {
+    max_concurrent_vms: number;
+    vm_memory_mb: number;
+    vm_cpus: number;
+  };
 }
 
 export interface DetectedCli {

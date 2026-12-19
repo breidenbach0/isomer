@@ -41,6 +41,8 @@ export class CodexAdapter implements CliAdapter {
       '-c',
       `mcp_servers.vm_bridge.args=${tomlArgs}`,
       '-c',
+      'mcp_servers.isomer.enabled=false',
+      '-c',
       'mcp_servers.vm-swarm.enabled=false',
     ];
 
@@ -105,13 +107,15 @@ export class CodexAdapter implements CliAdapter {
 
   buildOAuthLoginCommand(binaryPath: string, profileDir: string) {
     mkdirSync(profileDir, { recursive: true });
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      CODEX_HOME: profileDir,
+    };
+    delete env.OPENAI_API_KEY;
     return {
       command: binaryPath,
       args: ['login'],
-      env: {
-        ...process.env,
-        CODEX_HOME: profileDir,
-      },
+      env,
     };
   }
 }

@@ -1,5 +1,65 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { SbxManager, type CommandResult } from './manager.js';
+import {
+  parseUnifiedDiffFiles,
+  projectSandboxName,
+  resolveRepoPath,
+  SbxManager,
+  type CommandResult,
+} from './manager.js';
+
+describe('resolveRepoPath', () => {
+  it('expands tilde, strips quotes, and unescapes spaces', () => {
+    expect(resolveRepoPath('~/microvm-orchestrator')).toBe(
+      join(homedir(), 'microvm-orchestrator'),
+    );
+    expect(resolveRepoPath('"~/my\\ project"')).toBe(join(homedir(), 'my project'));
+    expect(resolveRepoPath("'/tmp/some repo'")).toBe('/tmp/some repo');
+  });
+
+  it('resolves bare repo directory names inside home dir', () => {
+    expect(resolveRepoPath('microvm-orchestrator')).toBe(
+      join(homedir(), 'microvm-orchestrator'),
+    );
+  });
+});
+
+describe('parseUnifiedDiffFiles', () => {
+  it('parses modified, added, and deleted files with accurate line counts', () => {
+    const sample = [
+      'diff --git a/src/a.ts b/src/a.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1,3 +1,4 @@',
+      ' const x = 1;',
+      '-const y = 2;',
+      '+const y = 3;',
+      '+const z = 4;',
+      'diff --git a/src/new.ts b/src/new.ts',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/src/new.ts',
+      '@@ -0,0 +1,2 @@',
+      '+export const ok = true;',
+      '+export const n = 1;',
+      'diff --git a/src/old.ts b/src/old.ts',
+      'deleted file mode 100644',
+      '--- a/src/old.ts',
+      '+++ /dev/null',
+      '@@ -1,1 +0,0 @@',
+      '-export const legacy = true;',
+    ].join('\n');
+
+    const files = parseUnifiedDiffFiles(sample);
+    expect(files).toHaveLength(3);
+    expect(files[0]).toMatchObject({ path: 'src/a.ts', status: 'modified', additions: 2, deletions: 1 });
+    expect(files[1]).toMatchObject({ path: 'src/new.ts', status: 'added', additions: 2, deletions: 0 });
+    expect(files[2]).toMatchObject({ path: 'src/old.ts', status: 'deleted', additions: 0, deletions: 1 });
+    expect(files[0].diff).toContain('+const z = 4;');
+  });
+});
 
 describe('SbxManager', () => {
   it('fails fast when repoPath is not a Git repository', async () => {
@@ -13,7 +73,67 @@ describe('SbxManager', () => {
     );
   });
 
-  it('creates an isolated --clone shell MicroVM and detects workspace root', async () => {
+  it('derives deterministic sbx-safe names per project repo and runtime', () => {
+    const a = projectSandboxName('~/my-project', 'microvm');
+    const b = projectSandboxName(join(homedir(), 'my-project'), 'microvm');
+    const c = projectSandboxName('~/other-project', 'microvm');
+    const d = projectSandboxName('~/my-project', 'container');
+    expect(a).toBe(b);
+    expect(a).not.toBe(c);
+    expect(a).toMatch(/^isomer-proj-my-project-[a-f0-9]{8}$/);
+    expect(d).toMatch(/^isomer-ctr-my-project-[a-f0-9]{8}$/);
+    expect(a.length).toBeLessThanOrEqual(63);
+    expect(d.length).toBeLessThanOrEqual(63);
+  });
+
+  it('creates and removes an isolated Docker container sandbox with resource flags', async () => {
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const mgr = new SbxManager(async (cmd, args): Promise<CommandResult> => {
+      calls.push({ cmd, args });
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+
+    const created = await mgr.createCloneSandbox(
+      'isomer-ctr-my-repo-12345678',
+      '/Users/me/my-repo',
+      { offline: true, cpus: 2, memoryMb: 2048 },
+    );
+    expect(created.workspaceRoot).toBe('/workspace');
+    const runCall = calls.find((c) => c.cmd === 'docker' && c.args[0] === 'run');
+    expect(runCall).toEqual({
+      cmd: 'docker',
+      args: [
+        'run',
+        '-d',
+        '--name',
+        'isomer-ctr-my-repo-12345678',
+        '--network',
+        'none',
+        '--cpus',
+        '2',
+        '--memory',
+        '2048m',
+        '-v',
+        '/Users/me/my-repo:/host-repo:ro',
+        '-w',
+        '/workspace',
+        'node:22-bookworm',
+        'sleep',
+        'infinity',
+      ],
+    });
+
+    await mgr.execInSandbox('isomer-ctr-my-repo-12345678', 'echo hi');
+    expect(calls.some((c) => c.cmd === 'docker' && c.args[0] === 'exec' && c.args.at(-1) === 'echo hi')).toBe(true);
+
+    await mgr.removeSandbox('isomer-ctr-my-repo-12345678');
+    expect(calls.at(-1)).toEqual({
+      cmd: 'docker',
+      args: ['rm', '-f', 'isomer-ctr-my-repo-12345678'],
+    });
+  });
+
+  it('creates an isolated --clone shell MicroVM with resource flags and detects workspace root', async () => {
     const calls: Array<{ cmd: string; args: string[] }> = [];
     const mgr = new SbxManager(async (cmd, args): Promise<CommandResult> => {
       calls.push({ cmd, args });
@@ -26,8 +146,10 @@ describe('SbxManager', () => {
       return { exitCode: 0, stdout: '', stderr: '' };
     });
 
-    const created = await mgr.createCloneSandbox('vm-swarm-abc1', '/Users/me/my-repo', {
+    const created = await mgr.createCloneSandbox('isomer-proj-my-repo-12345678', '/Users/me/my-repo', {
       offline: true,
+      cpus: 2,
+      memoryMb: 3072,
     });
     expect(created.workspaceRoot).toBe('/workspace/my-repo');
     expect(calls[0]).toEqual({
@@ -36,10 +158,14 @@ describe('SbxManager', () => {
         'create',
         '--no-progress',
         '--name',
-        'vm-swarm-abc1',
+        'isomer-proj-my-repo-12345678',
         '--clone',
         '--deny-network',
         '*',
+        '--cpus',
+        '2',
+        '--memory',
+        '3072m',
         'shell',
         '/Users/me/my-repo',
       ],

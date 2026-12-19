@@ -59,7 +59,7 @@ describe('Orchestrator MCP server', () => {
     const res = await client.callTool({ name: 'list_profiles', arguments: {} });
     expect(res.isError).toBe(true);
     const content = res.content as Array<{ text: string }>;
-    expect(content[0].text).toMatch(/Recursive vm-swarm delegation is forbidden/i);
+    expect(content[0].text).toMatch(/Recursive isomer delegation is forbidden/i);
 
     await client.close();
     await server.close();

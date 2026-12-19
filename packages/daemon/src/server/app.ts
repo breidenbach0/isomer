@@ -4,15 +4,26 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { extname, join, normalize } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { cpus, freemem, homedir, totalmem } from 'node:os';
+import { basename, extname, join, normalize, resolve, sep } from 'node:path';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
+  ContinueTaskSchema,
   CreateProfileSchema,
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
   DelegateTaskSchema,
+  InstallRuntimeSchema,
   UpdateProfileSchema,
   UpdateSettingsSchema,
   type TaskLogEvent,
@@ -27,8 +38,30 @@ import {
 import { buildConnectSnippets } from '../mcp/snippets.js';
 import { TaskExecutor } from '../runner/executor.js';
 import { OAuthSessionManager } from '../runner/oauth.js';
-import { SbxManager } from '../sbx/manager.js';
+import { defaultCommandRunner, SbxManager } from '../sbx/manager.js';
+import { detectRuntimes, RuntimeInstaller } from '../sbx/runtimes.js';
 import { createDefaultSecretVault, type SecretVault } from '../vault/secrets.js';
+import { HttpsTunnelManager } from './tunnel.js';
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const EXTERNAL_ALLOWED_PATHS = new Set([
+  '/.well-known/oauth-protected-resource',
+  '/.well-known/oauth-protected-resource/mcp',
+  '/.well-known/oauth-authorization-server',
+  '/oauth/register',
+  '/oauth/authorize',
+  '/oauth/authorize/decision',
+  '/oauth/token',
+  '/mcp',
+]);
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -68,6 +101,7 @@ export interface DaemonOptions {
   store?: StateStore;
   vault?: SecretVault;
   sbx?: SbxManager;
+  autoStartTunnel?: boolean;
 }
 
 export interface RunningDaemon {
@@ -89,6 +123,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
   const vault = opts.vault ?? createDefaultSecretVault(dataDir);
   const sbx = opts.sbx ?? new SbxManager();
   const oauth = new OAuthSessionManager(store, dataDir);
+  const runtimeInstaller = new RuntimeInstaller();
   const executor = new TaskExecutor({
     store,
     vault,
@@ -99,6 +134,52 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
   executor.startTtlReaper();
 
   const orchestratorBackend = createLocalOrchestratorBackend(store, executor);
+  const tunnel = new HttpsTunnelManager();
+  const customHttpsFile = join(dataDir, 'custom-https-url.txt');
+  const oauthClients = new Map<string, string>();
+  const oauthPending = new Map<
+    string,
+    {
+      clientId: string;
+      redirectUri: string;
+      state: string;
+      codeChallenge: string;
+      codeChallengeMethod: string;
+      expiresAt: number;
+    }
+  >();
+  const oauthCodes = new Map<
+    string,
+    {
+      clientId: string;
+      redirectUri: string;
+      codeChallenge: string;
+      codeChallengeMethod: string;
+      expiresAt: number;
+    }
+  >();
+  const oauthTokens = new Set<string>();
+
+  function isExternalRequest(req: IncomingMessage): boolean {
+    return Boolean(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']);
+  }
+
+  function resolvePublicOrigin(req: IncomingMessage): string {
+    const activeTunnel = tunnel.getPublicUrl();
+    if (activeTunnel) return activeTunnel;
+    const fwdProto = String(req.headers['x-forwarded-proto'] ?? '')
+      .split(',')[0]
+      ?.trim()
+      .toLowerCase();
+    if (fwdProto === 'https') {
+      const fwdHost =
+        String(req.headers['x-forwarded-host'] ?? '')
+          .split(',')[0]
+          ?.trim() || String(req.headers.host ?? '').trim();
+      if (fwdHost) return `https://${fwdHost}`;
+    }
+    return `http://${host}:${port}`;
+  }
 
   const server = createServer(async (req, res) => {
     try {
@@ -117,8 +198,242 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
         return;
       }
 
+      // External tunnel/proxy firewall: expose only OAuth 2.1 + protected /mcp
+      const external = isExternalRequest(req);
+      if (external && !EXTERNAL_ALLOWED_PATHS.has(pathname)) {
+        sendJson(res, 403, {
+          error: 'Local API and dashboard are only accessible from localhost.',
+        });
+        return;
+      }
+
+      // MCP Connector OAuth 2.1 Discovery & Auth Flow (HTTPS-aware for remote provider servers)
+      const issuerBase = resolvePublicOrigin(req);
+      if (
+        method === 'GET' &&
+        (pathname === '/.well-known/oauth-protected-resource' ||
+          pathname === '/.well-known/oauth-protected-resource/mcp')
+      ) {
+        sendJson(res, 200, {
+          resource: `${issuerBase}/mcp`,
+          authorization_servers: [issuerBase],
+          bearer_methods_supported: ['header'],
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/.well-known/oauth-authorization-server') {
+        sendJson(res, 200, {
+          issuer: issuerBase,
+          authorization_endpoint: `${issuerBase}/oauth/authorize`,
+          token_endpoint: `${issuerBase}/oauth/token`,
+          registration_endpoint: `${issuerBase}/oauth/register`,
+          response_types_supported: ['code'],
+          grant_types_supported: ['authorization_code'],
+          token_endpoint_auth_methods_supported: ['none'],
+          code_challenge_methods_supported: ['S256', 'plain'],
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/oauth/register') {
+        const body = (await readJsonBody(req)) as Record<string, unknown>;
+        const clientId = `isomer_client_${randomUUID().slice(0, 12)}`;
+        const clientName =
+          typeof body.client_name === 'string' && body.client_name.trim()
+            ? body.client_name.trim()
+            : 'MCP Client';
+        oauthClients.set(clientId, clientName);
+        sendJson(res, 201, {
+          client_id: clientId,
+          client_name: clientName,
+          redirect_uris: Array.isArray(body.redirect_uris) ? body.redirect_uris : [],
+          grant_types: ['authorization_code'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'none',
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/oauth/authorize') {
+        const redirectUri = url.searchParams.get('redirect_uri') ?? '';
+        const stateParam = url.searchParams.get('state') ?? '';
+        const clientId = url.searchParams.get('client_id') ?? 'isomer_client';
+        const codeChallenge = url.searchParams.get('code_challenge') ?? '';
+        const codeChallengeMethod = (
+          url.searchParams.get('code_challenge_method') ?? 'S256'
+        ).trim();
+        let parsedRedirect: URL;
+        try {
+          parsedRedirect = new URL(redirectUri);
+          if (parsedRedirect.protocol !== 'http:' && parsedRedirect.protocol !== 'https:') {
+            throw new Error('bad protocol');
+          }
+        } catch {
+          sendJson(res, 400, { error: 'Invalid redirect_uri' });
+          return;
+        }
+        const nonce = `isomer_req_${randomUUID().replace(/-/g, '')}`;
+        oauthPending.set(nonce, {
+          clientId,
+          redirectUri,
+          state: stateParam,
+          codeChallenge,
+          codeChallengeMethod,
+          expiresAt: Date.now() + 300_000,
+        });
+        const clientLabel = oauthClients.get(clientId) ?? clientId;
+        const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Authorize Isomer Connector</title>
+  <style>
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#09090b;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;padding:24px;}
+    .card{width:100%;max-width:420px;background:#111114;border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:28px;box-sizing:border-box;}
+    h1{margin:0 0 8px;font-size:18px;font-weight:600;}
+    p{margin:0 0 18px;font-size:13px;line-height:1.5;color:#a1a1aa;}
+    .meta{background:#09090b;border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:12px;margin-bottom:20px;font-size:12px;color:#d4d4d8;}
+    .meta div+div{margin-top:6px;}
+    .label{color:#71717a;}
+    code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#f4f4f5;}
+    .actions{display:flex;gap:10px;}
+    button{flex:1;padding:10px 14px;border-radius:10px;font-size:13px;font-weight:500;cursor:pointer;border:1px solid rgba(255,255,255,.12);}
+    .approve{background:#f4f4f5;color:#09090b;border-color:#f4f4f5;}
+    .deny{background:transparent;color:#d4d4d8;}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Connect Isomer MCP</h1>
+    <p>An external client is requesting access to your Isomer sandbox orchestrator.</p>
+    <div class="meta">
+      <div><span class="label">Client:</span> <code>${escapeHtml(clientLabel)}</code></div>
+      <div><span class="label">Redirect:</span> <code>${escapeHtml(parsedRedirect.host)}</code></div>
+    </div>
+    <form method="POST" action="/oauth/authorize/decision" class="actions">
+      <input type="hidden" name="nonce" value="${escapeHtml(nonce)}" />
+      <button type="submit" name="decision" value="deny" class="deny">Deny</button>
+      <button type="submit" name="decision" value="approve" class="approve">Approve</button>
+    </form>
+  </div>
+</body>
+</html>`;
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': Buffer.byteLength(html),
+        });
+        res.end(html);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/oauth/authorize/decision') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) {
+          chunks.push(typeof c === 'string' ? Buffer.from(c) : c);
+        }
+        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        const params = new URLSearchParams(raw);
+        const nonce = params.get('nonce') ?? '';
+        const decision = params.get('decision') ?? '';
+        const pending = oauthPending.get(nonce);
+        oauthPending.delete(nonce);
+        if (!pending || pending.expiresAt < Date.now()) {
+          sendJson(res, 400, { error: 'Authorization request expired.' });
+          return;
+        }
+        const target = new URL(pending.redirectUri);
+        if (decision !== 'approve') {
+          target.searchParams.set('error', 'access_denied');
+          if (pending.state) target.searchParams.set('state', pending.state);
+          res.writeHead(302, { location: target.toString() });
+          res.end();
+          return;
+        }
+        const code = `isomer_code_${randomUUID().replace(/-/g, '')}`;
+        oauthCodes.set(code, {
+          clientId: pending.clientId,
+          redirectUri: pending.redirectUri,
+          codeChallenge: pending.codeChallenge,
+          codeChallengeMethod: pending.codeChallengeMethod,
+          expiresAt: Date.now() + 120_000,
+        });
+        target.searchParams.set('code', code);
+        if (pending.state) target.searchParams.set('state', pending.state);
+        res.writeHead(302, { location: target.toString() });
+        res.end();
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/oauth/token') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) {
+          chunks.push(typeof c === 'string' ? Buffer.from(c) : c);
+        }
+        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        const ct = String(req.headers['content-type'] ?? '');
+        let code = '';
+        let codeVerifier = '';
+        if (ct.includes('application/x-www-form-urlencoded')) {
+          const sp = new URLSearchParams(raw);
+          code = sp.get('code') ?? '';
+          codeVerifier = sp.get('code_verifier') ?? '';
+        } else if (raw) {
+          try {
+            const parsed = JSON.parse(raw) as Record<string, unknown>;
+            code = String(parsed.code ?? '');
+            codeVerifier = String(parsed.code_verifier ?? '');
+          } catch {
+            code = '';
+          }
+        }
+        const entry = oauthCodes.get(code);
+        if (!entry || entry.expiresAt < Date.now()) {
+          sendJson(res, 400, { error: 'invalid_grant' });
+          return;
+        }
+        if (entry.codeChallenge) {
+          if (!codeVerifier) {
+            sendJson(res, 400, { error: 'invalid_grant' });
+            return;
+          }
+          const expected =
+            entry.codeChallengeMethod.toLowerCase() === 'plain'
+              ? codeVerifier
+              : createHash('sha256').update(codeVerifier).digest('base64url');
+          if (expected !== entry.codeChallenge) {
+            sendJson(res, 400, { error: 'invalid_grant' });
+            return;
+          }
+        }
+        oauthCodes.delete(code);
+        const accessToken = `isomer_tok_${randomUUID().replace(/-/g, '')}`;
+        oauthTokens.add(accessToken);
+        sendJson(res, 200, {
+          access_token: accessToken,
+          token_type: 'Bearer',
+          expires_in: 86400 * 30,
+        });
+        return;
+      }
+
       // Streamable HTTP MCP Endpoint for Orchestrator clients
       if (pathname === '/mcp') {
+        if (external) {
+          const authHeader = String(req.headers.authorization ?? '');
+          const token = authHeader.startsWith('Bearer ')
+            ? authHeader.slice(7).trim()
+            : '';
+          if (!token || !oauthTokens.has(token)) {
+            res.writeHead(401, {
+              'content-type': 'application/json; charset=utf-8',
+              'www-authenticate': `Bearer resource_metadata="${issuerBase}/.well-known/oauth-protected-resource"`,
+            });
+            res.end(JSON.stringify({ error: 'Authorization required' }));
+            return;
+          }
+        }
         const mcpServer = createOrchestratorMcpServer(orchestratorBackend);
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
@@ -145,6 +460,48 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/system') {
+        const totalCpus = Math.max(1, cpus().length);
+        const totalMemoryMb = Math.round(totalmem() / (1024 * 1024));
+        const freeMemoryMb = Math.round(freemem() / (1024 * 1024));
+        const totalGb = totalMemoryMb / 1024;
+        const recMaxVms = totalGb <= 8 ? 1 : totalGb <= 24 ? 2 : 3;
+        const recTotalRamMb = Math.max(1024, Math.floor((totalMemoryMb * 0.5) / 512) * 512);
+        const recMemoryMb = Math.max(512, Math.floor(recTotalRamMb / recMaxVms / 512) * 512);
+        const recTotalCpus = Math.max(1, Math.floor(totalCpus * 0.5));
+        const recCpus = Math.max(1, Math.floor(recTotalCpus / recMaxVms));
+
+        sendJson(res, 200, {
+          total_cpus: totalCpus,
+          total_memory_mb: totalMemoryMb,
+          free_memory_mb: freeMemoryMb,
+          platform: process.platform,
+          arch: process.arch,
+          recommended: {
+            max_concurrent_vms: recMaxVms,
+            vm_memory_mb: recMemoryMb,
+            vm_cpus: recCpus,
+          },
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/runtimes') {
+        sendJson(res, 200, await detectRuntimes());
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/runtimes/install') {
+        sendJson(res, 200, runtimeInstaller.getState());
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/runtimes/install') {
+        const parsed = InstallRuntimeSchema.parse(await readJsonBody(req));
+        sendJson(res, 202, runtimeInstaller.startInstall(parsed.runtime));
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/detect') {
         const clis = await detectHostClis();
         sendJson(res, 200, { clis });
@@ -152,7 +509,128 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
       }
 
       if (method === 'GET' && pathname === '/api/snippets') {
-        sendJson(res, 200, buildConnectSnippets(host, port, opts.cliEntryPath));
+        sendJson(
+          res,
+          200,
+          buildConnectSnippets(host, port, opts.cliEntryPath, tunnel.getPublicUrl()),
+        );
+        return;
+      }
+
+      // HTTPS Tunnel Endpoints (localhost only)
+      if (method === 'GET' && pathname === '/api/tunnel') {
+        sendJson(res, 200, tunnel.getStatus());
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/tunnel/start') {
+        const body = (await readJsonBody(req)) as Record<string, unknown>;
+        const customUrl = typeof body.custom_url === 'string' ? body.custom_url.trim() : '';
+        if (customUrl) {
+          const status = tunnel.setCustomUrl(customUrl);
+          if (status.public_url) {
+            writeFileSync(customHttpsFile, status.public_url, 'utf8');
+          }
+          sendJson(res, 200, status);
+        } else {
+          rmSync(customHttpsFile, { force: true });
+          sendJson(res, 200, tunnel.startCloudflared(`http://${host}:${port}`));
+        }
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/tunnel/stop') {
+        rmSync(customHttpsFile, { force: true });
+        sendJson(res, 200, tunnel.stop());
+        return;
+      }
+
+      // Local Git repository discovery & native folder picker
+      if (method === 'GET' && pathname === '/api/repos') {
+        const home = homedir();
+        const skipNames = new Set([
+          'Desktop',
+          'Documents',
+          'Downloads',
+          'Library',
+          'Movies',
+          'Music',
+          'Pictures',
+          'Public',
+          'Applications',
+        ]);
+        const roots = [
+          home,
+          join(home, 'Projects'),
+          join(home, 'Developer'),
+          join(home, 'Code'),
+          join(home, 'repos'),
+          join(home, 'src'),
+          join(home, 'workspace'),
+        ];
+
+        const seen = new Set<string>();
+        const priority: Array<{ name: string; path: string }> = [];
+        const discovered: Array<{ name: string; path: string }> = [];
+
+        const pushRepo = (rawDir: string, toPriority: boolean) => {
+          const abs = resolve(rawDir);
+          if (seen.has(abs)) return;
+          if (!existsSync(join(abs, '.git'))) return;
+          seen.add(abs);
+          const entry = { name: basename(abs), path: abs };
+          if (toPriority) priority.push(entry);
+          else discovered.push(entry);
+        };
+
+        for (const t of store.listTasks(50)) {
+          if (t.repo_path) pushRepo(t.repo_path, true);
+        }
+        pushRepo(process.cwd(), true);
+
+        for (const root of roots) {
+          try {
+            for (const ent of readdirSync(root, { withFileTypes: true })) {
+              if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+              if (root === home && skipNames.has(ent.name)) continue;
+              pushRepo(join(root, ent.name), false);
+            }
+          } catch {
+            // ignore inaccessible roots
+          }
+        }
+
+        discovered.sort((a, b) => a.name.localeCompare(b.name));
+        sendJson(res, 200, { repos: [...priority, ...discovered] });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/repos/pick') {
+        if (process.platform !== 'darwin') {
+          sendJson(res, 400, { error: 'Native folder picker is only supported on macOS' });
+          return;
+        }
+        const resPick = await defaultCommandRunner(
+          'osascript',
+          ['-e', 'POSIX path of (choose folder with prompt "Select Git Repository")'],
+          { timeoutMs: 120_000 },
+        );
+        if (resPick.exitCode !== 0) {
+          const msg = `${resPick.stderr} ${resPick.stdout}`;
+          if (msg.includes('-128') || /user canceled/i.test(msg)) {
+            sendJson(res, 200, { cancelled: true });
+            return;
+          }
+          sendJson(res, 400, { error: msg.trim() || 'Folder picker failed' });
+          return;
+        }
+        const pickedPath = resPick.stdout.trim();
+        const info = await sbx.validateGitRepo(pickedPath);
+        sendJson(res, 200, {
+          path: info.repoRoot,
+          name: basename(info.repoRoot),
+          branch: info.currentBranch,
+        });
         return;
       }
 
@@ -253,9 +731,17 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
           return;
         }
         if (method === 'DELETE') {
-          await vault.deleteSecret(profileId);
+          const existing = store.getProfile(profileId);
           oauth.cancelLogin(profileId);
+          await vault.deleteSecret(profileId);
           const ok = store.deleteProfile(profileId);
+          if (existing?.auth_mode === 'oauth_profile' && existing.profile_dir) {
+            const profilesRoot = resolve(dataDir, 'profiles');
+            const targetDir = resolve(existing.profile_dir);
+            if (targetDir.startsWith(profilesRoot + sep)) {
+              rmSync(targetDir, { recursive: true, force: true });
+            }
+          }
           sendJson(res, ok ? 200 : 404, { deleted: ok });
           return;
         }
@@ -323,6 +809,15 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
         return;
       }
 
+      const procKillMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/processes\/(\d+)\/kill$/);
+      if (procKillMatch && method === 'POST') {
+        const taskId = decodeURIComponent(procKillMatch[1]);
+        const pid = Number(procKillMatch[2]);
+        await executor.killTaskProcess(taskId, pid);
+        sendJson(res, 200, { killed: true, pid });
+        return;
+      }
+
       const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/([^/]+))?$/);
       if (taskMatch) {
         const taskId = decodeURIComponent(taskMatch[1]);
@@ -337,6 +832,32 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
             task,
             recent_logs: store.getTaskLogs(taskId, 300),
           });
+          return;
+        }
+        if (sub === 'continue' && method === 'POST') {
+          const parsed = ContinueTaskSchema.parse(await readJsonBody(req));
+          const updated = await executor.continueTask(taskId, parsed.prompt, {
+            async: parsed.async,
+            attachments: parsed.attachments,
+          });
+          sendJson(res, parsed.async ? 202 : 200, updated);
+          return;
+        }
+        if (sub === 'tree' && method === 'GET') {
+          sendJson(res, 200, await executor.getTaskTree(taskId));
+          return;
+        }
+        if (sub === 'file' && method === 'GET') {
+          const relPath = url.searchParams.get('path') ?? '';
+          sendJson(res, 200, await executor.getTaskFileContent(taskId, relPath));
+          return;
+        }
+        if (sub === 'files' && method === 'GET') {
+          sendJson(res, 200, await executor.getTaskFiles(taskId));
+          return;
+        }
+        if (sub === 'processes' && method === 'GET') {
+          sendJson(res, 200, await executor.getTaskProcesses(taskId));
           return;
         }
         if (sub === 'result' && method === 'GET') {
@@ -410,6 +931,26 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
     server.listen(port, host, () => resolve());
   });
 
+  const shouldAutoStart =
+    opts.autoStartTunnel ?? (process.env.VITEST !== 'true' && process.env.NODE_ENV !== 'test');
+  if (shouldAutoStart) {
+    let startedCustom = false;
+    if (existsSync(customHttpsFile)) {
+      try {
+        const saved = readFileSync(customHttpsFile, 'utf8').trim();
+        if (saved) {
+          tunnel.setCustomUrl(saved);
+          startedCustom = true;
+        }
+      } catch {
+        startedCustom = false;
+      }
+    }
+    if (!startedCustom) {
+      tunnel.startCloudflared(`http://${host}:${port}`);
+    }
+  }
+
   return {
     server,
     host,
@@ -417,6 +958,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
     store,
     executor,
     async close() {
+      tunnel.stop();
       executor.stopTtlReaper();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       store.close();
