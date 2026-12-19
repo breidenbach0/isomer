@@ -2,7 +2,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
   DelegateTaskSchema,
+  ORCHESTRATOR_PROMPTS,
   ORCHESTRATOR_TOOLS,
+  orchestratorParamDescription,
   type OrchestratorContextResponse,
 } from '@vm-swarm/shared';
 import type { StateStore } from '../db/store.js';
@@ -196,15 +198,14 @@ export function createOrchestratorMcpServer(
     },
   );
 
+  const promptArg = (name: string) =>
+    ORCHESTRATOR_PROMPTS.orchestrate.args.find((a) => a.name === name)?.description ?? '';
   server.prompt(
     'orchestrate',
-    'Plan and run a goal across the connected agent profiles, with the live Isomer briefing (profiles, worker tools, limits, shared variables) included.',
+    ORCHESTRATOR_PROMPTS.orchestrate.description,
     {
-      goal: z.string().min(1).describe('What should be achieved'),
-      repo_path: z
-        .string()
-        .optional()
-        .describe('Absolute path of the repository to work on (optional)'),
+      goal: z.string().min(1).describe(promptArg('goal')),
+      repo_path: z.string().optional().describe(promptArg('repo_path')),
     },
     async ({ goal, repo_path }) => {
       assertNotWorker();
@@ -243,19 +244,20 @@ export function createOrchestratorMcpServer(
     },
   );
 
+  const d = (param: string) => orchestratorParamDescription('delegate_task', param);
   server.tool(
     'delegate_task',
-    'Delegate a one-shot coding task to a configured agent profile inside an isolated Docker MicroVM (sbx --clone). Returns a host Git branch agent/<task-id> without mutating the active checkout.',
+    ORCHESTRATOR_TOOLS.delegate_task,
     {
-      profile_id: z.string().min(1),
-      repo_path: z.string().min(1),
-      prompt: z.string().min(1),
-      base_ref: z.string().optional(),
-      create_worktree: z.boolean().optional(),
-      include_uncommitted: z.boolean().optional(),
-      auto_cleanup: z.boolean().optional(),
-      timeout_sec: z.number().int().min(10).max(7200).optional(),
-      async: z.boolean().optional(),
+      profile_id: z.string().min(1).describe(d('profile_id')),
+      repo_path: z.string().min(1).describe(d('repo_path')),
+      prompt: z.string().min(1).describe(d('prompt')),
+      base_ref: z.string().optional().describe(d('base_ref')),
+      create_worktree: z.boolean().optional().describe(d('create_worktree')),
+      include_uncommitted: z.boolean().optional().describe(d('include_uncommitted')),
+      auto_cleanup: z.boolean().optional().describe(d('auto_cleanup')),
+      timeout_sec: z.number().int().min(10).max(7200).optional().describe(d('timeout_sec')),
+      async: z.boolean().optional().describe(d('async')),
     },
     async (args) => {
       try {
@@ -281,8 +283,8 @@ export function createOrchestratorMcpServer(
 
   server.tool(
     'get_task_status',
-    'Inspect current task status, MicroVM state, and recent log lines.',
-    { task_id: z.string().min(1) },
+    ORCHESTRATOR_TOOLS.get_task_status,
+    { task_id: z.string().min(1).describe(orchestratorParamDescription('get_task_status', 'task_id')) },
     async ({ task_id }) => {
       assertNotWorker();
       const status = await backend.getTaskStatus(task_id);
@@ -294,8 +296,8 @@ export function createOrchestratorMcpServer(
 
   server.tool(
     'get_task_result',
-    'Fetch the final summary, branch name, commit list, diff stat, and patch for a completed task.',
-    { task_id: z.string().min(1) },
+    ORCHESTRATOR_TOOLS.get_task_result,
+    { task_id: z.string().min(1).describe(orchestratorParamDescription('get_task_result', 'task_id')) },
     async ({ task_id }) => {
       assertNotWorker();
       const result = await backend.getTaskResult(task_id);
@@ -307,8 +309,8 @@ export function createOrchestratorMcpServer(
 
   server.tool(
     'cancel_task',
-    'Cancel a queued or running task and remove its isolated MicroVM.',
-    { task_id: z.string().min(1) },
+    ORCHESTRATOR_TOOLS.cancel_task,
+    { task_id: z.string().min(1).describe(orchestratorParamDescription('cancel_task', 'task_id')) },
     async ({ task_id }) => {
       assertNotWorker();
       const result = await backend.cancelTask(task_id);
@@ -320,8 +322,8 @@ export function createOrchestratorMcpServer(
 
   server.tool(
     'create_worktree',
-    'Check out a completed task branch agent/<task-id> into an isolated host Git worktree for direct inspection.',
-    { task_id: z.string().min(1) },
+    ORCHESTRATOR_TOOLS.create_worktree,
+    { task_id: z.string().min(1).describe(orchestratorParamDescription('create_worktree', 'task_id')) },
     async ({ task_id }) => {
       assertNotWorker();
       const result = await backend.createWorktree(task_id);
@@ -333,8 +335,8 @@ export function createOrchestratorMcpServer(
 
   server.tool(
     'cleanup_task',
-    'Remove any retained MicroVM and/or host worktree associated with a task.',
-    { task_id: z.string().min(1) },
+    ORCHESTRATOR_TOOLS.cleanup_task,
+    { task_id: z.string().min(1).describe(orchestratorParamDescription('cleanup_task', 'task_id')) },
     async ({ task_id }) => {
       assertNotWorker();
       const result = await backend.cleanupTask(task_id);

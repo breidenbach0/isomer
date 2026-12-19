@@ -7,17 +7,30 @@ import {
   Globe,
   Loader2,
   RefreshCw,
+  Wrench,
 } from 'lucide-react';
+import {
+  ORCHESTRATOR_PROMPTS,
+  ORCHESTRATOR_TOOL_PARAMS,
+  ORCHESTRATOR_TOOLS,
+  type OrchestratorToolName,
+} from '@vm-swarm/shared';
 import { api, type ConnectSnippets, type TunnelStatus } from '../api';
 
 interface Props {
   snippets: ConnectSnippets | null;
   onRefreshSnippets?: () => Promise<void>;
+  /** Opens Settings → Orchestrator (live briefing and worker tools). */
+  onOpenOrchestrator?: () => void;
 }
 
-export function ConnectView({ snippets, onRefreshSnippets }: Props) {
+const TOOL_NAMES = Object.keys(ORCHESTRATOR_TOOLS) as OrchestratorToolName[];
+const PROMPT_NAMES = Object.keys(ORCHESTRATOR_PROMPTS) as Array<keyof typeof ORCHESTRATOR_PROMPTS>;
+
+export function ConnectView({ snippets, onRefreshSnippets, onOpenOrchestrator }: Props) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [tunnel, setTunnel] = useState<TunnelStatus | null>(null);
   const [customOpen, setCustomOpen] = useState(false);
   const [customUrl, setCustomUrl] = useState('');
@@ -286,6 +299,116 @@ export function ConnectView({ snippets, onRefreshSnippets }: Props) {
         <pre className="p-3.5 rounded-xl bg-[#09090b] border border-white/[0.07] text-xs font-mono text-zinc-300 whitespace-pre-wrap leading-relaxed max-h-56 overflow-y-auto">
           {snippets.gemini_chat_prompt}
         </pre>
+      </div>
+
+      {/* Collapsible: tools the orchestrator works with */}
+      <div className="rounded-2xl bg-[#111114] border border-white/[0.08] overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setToolsOpen((v) => !v)}
+          aria-expanded={toolsOpen}
+          className="w-full px-5 py-3 flex items-center justify-between gap-3 text-xs font-medium text-zinc-400 hover:text-zinc-100 cursor-pointer"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Wrench className="w-3.5 h-3.5" />
+            Orchestrator tools
+            <span className="px-1.5 py-px rounded-md bg-white/[0.05] border border-white/[0.08] text-[10px] font-normal text-zinc-400 tabular-nums">
+              {TOOL_NAMES.length} tools · {PROMPT_NAMES.length} prompt
+            </span>
+          </span>
+          <ChevronDown
+            className={`w-4 h-4 transition-transform ${toolsOpen ? 'rotate-180' : ''}`}
+          />
+        </button>
+
+        {toolsOpen && (
+          <div className="px-5 pb-5 pt-3 space-y-3 border-t border-white/[0.06]">
+            <p className="text-xs text-zinc-400">
+              What an orchestrator connected to <code className="font-mono text-zinc-300">isomer</code>{' '}
+              can call. Delegated agents use a separate tool set inside the sandbox (vm_bridge).
+              {onOpenOrchestrator ? (
+                <>
+                  {' '}The live briefing the orchestrator receives automatically is shown under{' '}
+                  <button
+                    type="button"
+                    onClick={onOpenOrchestrator}
+                    className="text-zinc-300 underline decoration-white/20 underline-offset-2 hover:text-zinc-100 cursor-pointer"
+                  >
+                    Settings → Orchestrator
+                  </button>
+                  .
+                </>
+              ) : null}
+            </p>
+
+            <div className="rounded-xl border border-white/[0.07] divide-y divide-white/[0.06] overflow-hidden">
+              {TOOL_NAMES.map((name) => {
+                const params = ORCHESTRATOR_TOOL_PARAMS[name];
+                return (
+                  <div key={name} className="px-3.5 py-2.5 bg-[#09090b] space-y-1.5">
+                    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                      <code className="text-xs font-mono font-medium text-zinc-100">{name}</code>
+                      <span className="text-[11px] text-zinc-400">{ORCHESTRATOR_TOOLS[name]}</span>
+                    </div>
+                    {params.length > 0 ? (
+                      <div className="grid grid-cols-[auto_auto_1fr] gap-x-3 gap-y-0.5 pl-3 border-l border-white/[0.07]">
+                        {params.map((p) => (
+                          <div key={p.name} className="contents">
+                            <code className="text-[11px] font-mono text-zinc-200">
+                              {p.name}
+                              {p.required ? <span className="text-amber-300">*</span> : null}
+                            </code>
+                            <span className="text-[11px] font-mono text-zinc-500">{p.type}</span>
+                            <span className="text-[11px] text-zinc-500">{p.description}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="pl-3 text-[11px] text-zinc-600">No parameters</div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">
+                Prompts (slash commands)
+              </div>
+              <div className="rounded-xl border border-white/[0.07] divide-y divide-white/[0.06] overflow-hidden">
+                {PROMPT_NAMES.map((name) => {
+                  const prompt = ORCHESTRATOR_PROMPTS[name];
+                  return (
+                    <div key={name} className="px-3.5 py-2.5 bg-[#09090b] space-y-1.5">
+                      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                        <code className="text-xs font-mono font-medium text-zinc-100">{name}</code>
+                        <span className="text-[11px] text-zinc-400">{prompt.description}</span>
+                      </div>
+                      <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 pl-3 border-l border-white/[0.07]">
+                        {prompt.args.map((a) => (
+                          <div key={a.name} className="contents">
+                            <code className="text-[11px] font-mono text-zinc-200">
+                              {a.name}
+                              {a.required ? <span className="text-amber-300">*</span> : null}
+                            </code>
+                            <span className="text-[11px] text-zinc-500">{a.description}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="pl-3 text-[11px] text-zinc-500">
+                        In Claude Code:{' '}
+                        <code className="font-mono text-zinc-300">/mcp__isomer__{name} &lt;goal&gt;</code>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            <p className="text-[11px] text-zinc-600">
+              <span className="text-amber-300">*</span> required
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Collapsible Advanced CLI / JSON */}

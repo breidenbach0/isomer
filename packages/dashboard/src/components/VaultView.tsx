@@ -586,6 +586,12 @@ export function VaultView({ projects }: Props) {
           </li>
           <li>A project variable overrides a global one with the same name.</li>
           <li>
+            <span className="text-amber-300">Agents can read what they receive</span> — that is how
+            they use it. If an agent prints a value, it reaches its model provider; it could also
+            commit it. Prefer narrowly scoped, revocable credentials (test databases, short-lived
+            or read-only tokens).
+          </li>
+          <li>
             Orchestrators and workers are told the <span className="text-zinc-200">names</span>{' '}
             only, and secret values are replaced with{' '}
             <code className="font-mono text-zinc-300">[redacted:NAME]</code> in task logs and
