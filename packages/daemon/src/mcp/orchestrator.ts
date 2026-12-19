@@ -1,10 +1,29 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { DelegateTaskSchema } from '@vm-swarm/shared';
+import {
+  DelegateTaskSchema,
+  ORCHESTRATOR_TOOLS,
+  type OrchestratorContextResponse,
+} from '@vm-swarm/shared';
 import type { StateStore } from '../db/store.js';
 import type { TaskExecutor } from '../runner/executor.js';
+import type { SharedEnvService } from '../vault/shared-env.js';
+import { buildOrchestratorContext } from './capabilities.js';
+
+/**
+ * Used when the live briefing cannot be built (e.g. the daemon is unreachable
+ * while a stdio client connects). It points the orchestrator at
+ * get_capabilities, which fetches the live briefing later.
+ */
+export const FALLBACK_ORCHESTRATOR_INSTRUCTIONS = `# Isomer orchestrator
+
+You are the orchestrator for Isomer, which runs delegated coding agents (Claude Code, Codex, Gemini CLI) in isolated per-project sandboxes. Every task produces a host git branch agent/<task-id>; workers never touch the user's checkout.
+
+Start by calling \`get_capabilities\`: it returns the live list of agent profiles, the tools delegated agents have, sandbox limits, network rules and the names of shared environment variables. Then delegate with \`delegate_task\` (async: true to fan out), monitor with \`get_task_status\`, review with \`get_task_result\`, and \`cleanup_task\` when done. Never put secrets into task prompts.`;
 
 export interface OrchestratorBackend {
+  /** Live capabilities plus the rendered briefing for orchestrator sessions. */
+  getContext(): Promise<OrchestratorContextResponse>;
   listProfiles(): Promise<unknown>;
   delegateTask(input: z.infer<typeof DelegateTaskSchema>): Promise<unknown>;
   getTaskStatus(taskId: string): Promise<unknown>;
@@ -17,8 +36,12 @@ export interface OrchestratorBackend {
 export function createLocalOrchestratorBackend(
   store: StateStore,
   executor: TaskExecutor,
+  sharedEnv: SharedEnvService | null = null,
 ): OrchestratorBackend {
   return {
+    async getContext() {
+      return buildOrchestratorContext(store, sharedEnv);
+    },
     async listProfiles() {
       return store.listProfiles().map((p) => ({
         id: p.id,
@@ -104,6 +127,8 @@ export function createRemoteOrchestratorBackend(daemonUrl: string): Orchestrator
   }
 
   return {
+    getContext: () =>
+      requestJson('/api/orchestrator/context') as Promise<OrchestratorContextResponse>,
     listProfiles: () => requestJson('/api/profiles'),
     delegateTask: (input) =>
       requestJson('/api/tasks', { method: 'POST', body: input }),
@@ -126,9 +151,23 @@ export function createRemoteOrchestratorBackend(daemonUrl: string): Orchestrator
   };
 }
 
+export interface OrchestratorServerOptions {
+  isWorkerContext?: boolean;
+  /**
+   * Briefing sent in the MCP initialize result. Clients such as Claude Code
+   * add server instructions to the model's context automatically, so the
+   * orchestrator knows its agents and their capabilities without being told.
+   */
+  instructions?: string;
+}
+
+function jsonText(payload: unknown) {
+  return { content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }] };
+}
+
 export function createOrchestratorMcpServer(
   backend: OrchestratorBackend,
-  opts?: { isWorkerContext?: boolean },
+  opts?: OrchestratorServerOptions,
 ): McpServer {
   const assertNotWorker = () => {
     if (opts?.isWorkerContext || process.env.VM_SWARM_WORKER === '1') {
@@ -138,14 +177,62 @@ export function createOrchestratorMcpServer(
     }
   };
 
-  const server = new McpServer({
-    name: 'isomer',
-    version: '0.1.0',
-  });
+  const server = new McpServer(
+    {
+      name: 'isomer',
+      version: '0.1.0',
+    },
+    { instructions: opts?.instructions ?? FALLBACK_ORCHESTRATOR_INSTRUCTIONS },
+  );
+
+  server.tool(
+    'get_capabilities',
+    ORCHESTRATOR_TOOLS.get_capabilities,
+    {},
+    async () => {
+      assertNotWorker();
+      const context = await backend.getContext();
+      return jsonText(context.capabilities);
+    },
+  );
+
+  server.prompt(
+    'orchestrate',
+    'Plan and run a goal across the connected agent profiles, with the live Isomer briefing (profiles, worker tools, limits, shared variables) included.',
+    {
+      goal: z.string().min(1).describe('What should be achieved'),
+      repo_path: z
+        .string()
+        .optional()
+        .describe('Absolute path of the repository to work on (optional)'),
+    },
+    async ({ goal, repo_path }) => {
+      assertNotWorker();
+      let briefing = FALLBACK_ORCHESTRATOR_INSTRUCTIONS;
+      try {
+        briefing = (await backend.getContext()).instructions;
+      } catch {
+        // keep the fallback; get_capabilities can still be called later
+      }
+      const text = [
+        briefing,
+        '',
+        '---',
+        '',
+        `Goal: ${goal}`,
+        repo_path ? `Repository: ${repo_path}` : 'Repository: ask me if it is not clear from context.',
+        '',
+        'Plan the work as independent subtasks, pick a ready profile for each, delegate them, monitor them, review every diff, and report what landed on which agent/<task-id> branch.',
+      ].join('\n');
+      return {
+        messages: [{ role: 'user' as const, content: { type: 'text' as const, text } }],
+      };
+    },
+  );
 
   server.tool(
     'list_profiles',
-    'List configured agent subscription and API-key profiles available for isolated MicroVM delegation.',
+    ORCHESTRATOR_TOOLS.list_profiles,
     {},
     async () => {
       assertNotWorker();

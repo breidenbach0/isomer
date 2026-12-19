@@ -11,6 +11,10 @@ export interface AdapterContext {
   bridgeEntryScript: string;
   apiKey: string | null;
   binaryPath: string;
+  /** Env file inside the sandbox that `vm_exec` sources (shared vault variables). */
+  sandboxEnvFile?: string | null;
+  /** Names of shared vault variables available to `vm_exec`, for the worker prompt. */
+  sharedEnvNames?: string[];
 }
 
 export interface CliInvocation {
@@ -101,17 +105,43 @@ export function buildWorkerEnv(
   return env;
 }
 
+/** Arguments that start the `vm_bridge` MCP server for a worker. */
+export function buildBridgeArgs(ctx: AdapterContext): string[] {
+  const args = [
+    ctx.bridgeEntryScript,
+    'bridge',
+    '--sandbox',
+    ctx.sandboxName,
+    '--workspace',
+    ctx.workspaceRoot,
+  ];
+  if (ctx.sandboxEnvFile) {
+    args.push('--env-file', ctx.sandboxEnvFile);
+  }
+  return args;
+}
+
 export function buildWorkerPrompt(
   userPrompt: string,
   sandboxName: string,
   workspaceRoot: string,
+  sharedEnvNames: string[] = [],
 ): string {
+  const envLines =
+    sharedEnvNames.length > 0
+      ? [
+          `- These shared environment variables are set for every \`vm_exec\` command: ${sharedEnvNames
+            .map((name) => '$' + name)
+            .join(', ')}. Use them by name; never print, log, write to files or commit their values.`,
+        ]
+      : [];
   return [
     'IMPORTANT EXECUTION ENVIRONMENT INSTRUCTIONS:',
     `- You are running as an isolated worker agent. The target repository is ONLY inside Docker MicroVM "${sandboxName}" at "${workspaceRoot}".`,
     '- Do NOT read, search, or modify any files on the host machine. Your local working directory is an empty lockdown folder.',
     '- Use ONLY the `vm_bridge` MCP tools (`vm_list_files`, `vm_read_file`, `vm_write_file`, `vm_edit_file`, `vm_search`, `vm_exec`, `vm_git_status`, `vm_git_commit`) to inspect code, edit files, run builds/tests, and commit your changes.',
     '- Before finishing, run relevant verification commands via `vm_exec` and commit your changes inside the MicroVM using `vm_git_commit`.',
+    ...envLines,
     '- End with a concise summary of what you changed and verified.',
     '',
     'TASK:',

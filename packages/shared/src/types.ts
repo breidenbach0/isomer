@@ -165,6 +165,8 @@ export interface DaemonSettings {
   default_create_worktree: boolean;
   default_auto_cleanup: boolean;
   vm_idle_ttl_sec: number;
+  /** Extra rules appended to the briefing injected into orchestrator sessions. */
+  orchestrator_instructions?: string;
 }
 
 export interface RuntimeStatusInfo {
@@ -301,4 +303,48 @@ export interface BackgroundServiceStatus {
   installed: boolean;
   running: boolean;
   plist_or_unit_path: string | null;
+}
+
+/** `global` applies to every project; `project` only to tasks on `project_path`. */
+export type SharedEnvScope = 'global' | 'project';
+
+/**
+ * Where a shared variable is injected:
+ * - `sandbox`: into commands the worker runs inside the project sandbox (`vm_exec`).
+ * - `worker`: into the worker CLI process on the host (and the host MCP servers it starts).
+ * - `both`: into both.
+ */
+export type SharedEnvTarget = 'sandbox' | 'worker' | 'both';
+
+export interface SharedEnvVar {
+  id: string;
+  name: string;
+  scope: SharedEnvScope;
+  project_path: string | null;
+  description: string;
+  /** Secret values are write-only: the API never returns them. */
+  secret: boolean;
+  target: SharedEnvTarget;
+  /** The value, for entries that are not secret; always null for secrets. */
+  value: string | null;
+  has_value: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateSharedEnvInput {
+  name: string;
+  value: string;
+  scope?: SharedEnvScope;
+  project_path?: string | null;
+  description?: string;
+  secret?: boolean;
+  target?: SharedEnvTarget;
+}
+
+export interface UpdateSharedEnvInput {
+  value?: string;
+  description?: string;
+  secret?: boolean;
+  target?: SharedEnvTarget;
 }

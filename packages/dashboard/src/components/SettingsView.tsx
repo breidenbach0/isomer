@@ -12,16 +12,20 @@ import { GeneralSettingsView } from './GeneralSettingsView';
 import { ModelsView } from './ModelsView';
 import { MonitorView } from './MonitorView';
 import { NetworkView } from './NetworkView';
+import { OrchestratorView } from './OrchestratorView';
 import { ProfilesView } from './ProfilesView';
 import { ResourceConfigurator } from './ResourceConfigurator';
+import { VaultView } from './VaultView';
 
 export type SettingsSection =
   | 'general'
   | 'resources'
   | 'monitor'
   | 'network'
+  | 'vault'
   | 'providers'
   | 'models'
+  | 'orchestrator'
   | 'mcp';
 
 interface Props {
@@ -61,20 +65,8 @@ export function SettingsView({
   onResetComplete,
   onUninstalled,
 }: Props) {
-  const titleKey =
-    section === 'general'
-      ? 'general'
-      : section === 'resources'
-        ? 'resources'
-        : section === 'monitor'
-          ? 'monitor'
-          : section === 'network'
-            ? 'network'
-            : section === 'providers'
-              ? 'providers'
-              : section === 'models'
-                ? 'models'
-                : 'mcp';
+  // Every section id doubles as its i18n title key.
+  const titleKey = section;
 
   return (
     <div className="flex-1 overflow-y-auto bg-[#09090b] p-4 sm:p-6">
@@ -115,6 +107,8 @@ export function SettingsView({
 
         {section === 'network' && <NetworkView projects={projects} />}
 
+        {section === 'vault' && <VaultView projects={projects} />}
+
         {section === 'providers' && (
           <ProfilesView
             profiles={profiles}
@@ -128,6 +122,14 @@ export function SettingsView({
             language={language}
             profiles={profiles}
             onOpenProviders={() => onSelectSection('providers')}
+          />
+        )}
+
+        {section === 'orchestrator' && (
+          <OrchestratorView
+            settings={settings}
+            onUpdateSettings={onUpdateSettings}
+            onOpenVault={() => onSelectSection('vault')}
           />
         )}
 

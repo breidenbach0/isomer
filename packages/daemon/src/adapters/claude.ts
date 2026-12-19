@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  buildBridgeArgs,
   buildWorkerEnv,
   buildWorkerPrompt,
   type AdapterContext,
@@ -20,14 +21,7 @@ export class ClaudeAdapter implements CliAdapter {
       mcpServers: {
         vm_bridge: {
           command: ctx.nodeBin,
-          args: [
-            ctx.bridgeEntryScript,
-            'bridge',
-            '--sandbox',
-            ctx.sandboxName,
-            '--workspace',
-            ctx.workspaceRoot,
-          ],
+          args: buildBridgeArgs(ctx),
         },
       },
     };
@@ -60,6 +54,7 @@ export class ClaudeAdapter implements CliAdapter {
       ctx.prompt,
       ctx.sandboxName,
       ctx.workspaceRoot,
+      ctx.sharedEnvNames,
     );
     args.push(framedPrompt);
 

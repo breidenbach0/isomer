@@ -1,5 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import {
+  buildBridgeArgs,
   buildWorkerEnv,
   buildWorkerPrompt,
   type AdapterContext,
@@ -18,14 +19,7 @@ export class CodexAdapter implements CliAdapter {
   buildInvocation(ctx: AdapterContext): CliInvocation {
     mkdirSync(ctx.lockdownDir, { recursive: true });
 
-    const bridgeArgs = [
-      ctx.bridgeEntryScript,
-      'bridge',
-      '--sandbox',
-      ctx.sandboxName,
-      '--workspace',
-      ctx.workspaceRoot,
-    ];
+    const bridgeArgs = buildBridgeArgs(ctx);
     const tomlArgs = `[${bridgeArgs.map(toTomlString).join(', ')}]`;
 
     const args: string[] = [
@@ -65,6 +59,7 @@ export class CodexAdapter implements CliAdapter {
       ctx.prompt,
       ctx.sandboxName,
       ctx.workspaceRoot,
+      ctx.sharedEnvNames,
     );
     args.push(framedPrompt);
 

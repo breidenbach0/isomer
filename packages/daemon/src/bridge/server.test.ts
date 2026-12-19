@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SbxManager } from '../sbx/manager.js';
-import { createVmBridgeHandlers } from './server.js';
+import { createVmBridgeHandlers, withSandboxEnv } from './server.js';
 
 describe('vm_bridge handlers', () => {
   it('writes and edits files via base64 inside sandbox while blocking path escapes', async () => {
@@ -40,5 +40,30 @@ describe('vm_bridge handlers', () => {
     await expect(
       bridge.vmReadFile({ path: '../../etc/passwd' }),
     ).rejects.toThrow(/escapes MicroVM workspace root/);
+  });
+
+  it('sources the task env file before vm_exec commands only', async () => {
+    const commands: string[] = [];
+    const sbx = new SbxManager(async (_cmd, args) => {
+      commands.push(args.at(-1) ?? '');
+      return { exitCode: 0, stdout: 'ok', stderr: '' };
+    });
+    const bridge = createVmBridgeHandlers('vm-1', '/workspace/repo', sbx, {
+      envFile: '/tmp/isomer-env/task_abc.env',
+    });
+
+    await bridge.vmExec({ command: 'npm test' });
+    expect(commands[0]).toBe(
+      "if [ -r '/tmp/isomer-env/task_abc.env' ]; then . '/tmp/isomer-env/task_abc.env'; fi\nnpm test",
+    );
+    await bridge.vmGitStatus();
+    expect(commands[1]).not.toContain('isomer-env');
+  });
+
+  it('refuses env file paths outside the Isomer env directory', () => {
+    expect(withSandboxEnv('ls', null)).toBe('ls');
+    for (const bad of ['/etc/profile', "/tmp/isomer-env/x.env'; rm -rf /; '", '/tmp/isomer-env/../x.env']) {
+      expect(() => withSandboxEnv('ls', bad)).toThrow(/Refusing unexpected sandbox env file/);
+    }
   });
 });

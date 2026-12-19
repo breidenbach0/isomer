@@ -1,7 +1,13 @@
 import {
   DEFAULT_NETWORK_POLICY,
+  PROVIDER_CLI_LABELS,
+  VM_BRIDGE_TOOLS,
+  renderOrchestratorInstructions,
   type BackgroundServiceStatus,
   type CreateProfileInput,
+  type CreateSharedEnvInput,
+  type OrchestratorCapabilities,
+  type OrchestratorContextResponse,
   type DaemonSettings,
   type DelegateTaskInput,
   type DetectedCli,
@@ -13,6 +19,7 @@ import {
   type RuntimeInstallState,
   type RuntimesResponse,
   type SandboxRuntime,
+  type SharedEnvVar,
   type SystemResourcesInfo,
   type TaskAttachmentInput,
   type TaskFileContentResponse,
@@ -22,6 +29,7 @@ import {
   type TaskRecord,
   type TaskTreeResponse,
   type UpdateProfileInput,
+  type UpdateSharedEnvInput,
 } from '@vm-swarm/shared';
 import type { ConnectSnippets, LocalRepo, TunnelStatus } from './api';
 
@@ -94,6 +102,38 @@ function makeDefaultSettings(): DaemonSettings {
     default_auto_cleanup: true,
     vm_idle_ttl_sec: 1800,
   };
+}
+
+function makeDefaultSharedEnv(): SharedEnvVar[] {
+  const now = new Date().toISOString();
+  return [
+    {
+      id: 'env_demo_db',
+      name: 'DATABASE_URL',
+      scope: 'global',
+      project_path: null,
+      description: 'Shared Postgres for integration tests',
+      secret: true,
+      target: 'sandbox',
+      value: null,
+      has_value: true,
+      created_at: now,
+      updated_at: now,
+    },
+    {
+      id: 'env_demo_node',
+      name: 'NODE_ENV',
+      scope: 'global',
+      project_path: null,
+      description: '',
+      secret: false,
+      target: 'both',
+      value: 'test',
+      has_value: true,
+      created_at: now,
+      updated_at: now,
+    },
+  ];
 }
 
 function makeDefaultNetwork(): NetworkPolicy {
@@ -204,6 +244,7 @@ export function createPreviewApi() {
   let profiles: Profile[] = makeDefaultProfiles();
   let settings: DaemonSettings = makeDefaultSettings();
   let network: NetworkPolicy = makeDefaultNetwork();
+  let sharedEnv: SharedEnvVar[] = makeDefaultSharedEnv();
   let sandboxes: MonitorSandboxEntry[] = makeDefaultSandboxes();
   let totalReaped = 0;
   let lastReapAt: string | null = new Date(Date.now() - 42_000).toISOString();
@@ -329,6 +370,7 @@ export function createPreviewApi() {
     profiles = opts?.keepProfiles ? makeDefaultProfiles() : [];
     settings = makeDefaultSettings();
     network = makeDefaultNetwork();
+    sharedEnv = makeDefaultSharedEnv();
     sandboxes = makeDefaultSandboxes();
     totalReaped = 0;
     lastReapAt = new Date().toISOString();
@@ -606,6 +648,109 @@ export function createPreviewApi() {
     },
     cleanupTask: async (id: string): Promise<TaskRecord> => {
       throw new Error(`Preview task not found: ${id}`);
+    },
+    listSharedEnv: async (): Promise<SharedEnvVar[]> => sharedEnv.map((e) => ({ ...e })),
+    createSharedEnv: async (input: CreateSharedEnvInput): Promise<SharedEnvVar> => {
+      const scope = input.scope ?? 'global';
+      const projectPath = scope === 'project' ? (input.project_path ?? null) : null;
+      if (sharedEnv.some((e) => e.name === input.name && e.scope === scope && e.project_path === projectPath)) {
+        throw new Error(`A shared variable named ${input.name} already exists in this scope`);
+      }
+      const now = new Date().toISOString();
+      const secret = input.secret ?? true;
+      const entry: SharedEnvVar = {
+        id: `env_${Math.random().toString(16).slice(2, 14)}`,
+        name: input.name,
+        scope,
+        project_path: projectPath,
+        description: input.description ?? '',
+        secret,
+        target: input.target ?? 'sandbox',
+        value: secret ? null : input.value,
+        has_value: true,
+        created_at: now,
+        updated_at: now,
+      };
+      sharedEnv = [...sharedEnv, entry];
+      return { ...entry };
+    },
+    updateSharedEnv: async (id: string, patch: UpdateSharedEnvInput): Promise<SharedEnvVar> => {
+      const existing = sharedEnv.find((e) => e.id === id);
+      if (!existing) throw new Error('Shared variable not found');
+      if (existing.secret && patch.secret === false && patch.value === undefined) {
+        throw new Error('Provide a new value to turn a secret into a plain variable; stored secrets are never revealed.');
+      }
+      const secret = patch.secret ?? existing.secret;
+      const next: SharedEnvVar = {
+        ...existing,
+        description: patch.description ?? existing.description,
+        target: patch.target ?? existing.target,
+        secret,
+        value: secret ? null : (patch.value ?? existing.value),
+        updated_at: new Date().toISOString(),
+      };
+      sharedEnv = sharedEnv.map((e) => (e.id === id ? next : e));
+      return { ...next };
+    },
+    deleteSharedEnv: async (id: string) => {
+      const before = sharedEnv.length;
+      sharedEnv = sharedEnv.filter((e) => e.id !== id);
+      return { deleted: sharedEnv.length < before };
+    },
+    getOrchestratorContext: async (): Promise<OrchestratorContextResponse> => {
+      const capabilities: OrchestratorCapabilities = {
+        generated_at: new Date().toISOString(),
+        runtime: {
+          sandbox_runtime: settings.sandbox_runtime,
+          max_concurrent_sandboxes: settings.max_concurrent_vms,
+          sandbox_memory_mb: settings.vm_memory_mb,
+          sandbox_cpus: settings.vm_cpus,
+          total_ram_budget_mb:
+            settings.total_ram_budget_mb ?? settings.max_concurrent_vms * settings.vm_memory_mb,
+          total_cpu_budget: settings.total_cpu_budget ?? settings.max_concurrent_vms * settings.vm_cpus,
+          default_timeout_sec: settings.default_timeout_sec,
+          max_timeout_sec: 7200,
+          default_create_worktree: settings.default_create_worktree,
+          default_auto_cleanup: settings.default_auto_cleanup,
+          idle_ttl_sec: settings.vm_idle_ttl_sec,
+        },
+        network: {
+          mode: network.global.mode,
+          block_lan: network.global.block_lan,
+          allowed_domains: network.global.allowed_domains,
+          blocked_domains: network.global.blocked_domains,
+          overrides: network.overrides.map((o) => ({ label: o.label, kind: o.kind, mode: o.mode })),
+        },
+        profiles: profiles.map((p) => ({
+          id: p.id,
+          name: p.name,
+          provider: p.provider,
+          cli: PROVIDER_CLI_LABELS[p.provider],
+          model: p.model,
+          auth_mode: p.auth_mode,
+          auth_status: p.auth_status,
+          ready: !['needs_login', 'missing_key', 'cli_missing'].includes(p.auth_status),
+          inherit_host_plugins: p.inherit_host_plugins,
+          offline: p.offline,
+          max_concurrency: p.max_concurrency,
+          routing_hint: p.routing_hint,
+        })),
+        worker_tools: Object.entries(VM_BRIDGE_TOOLS).map(([name, description]) => ({
+          name,
+          description,
+        })),
+        shared_env: sharedEnv.map((e) => ({
+          name: e.name,
+          scope: e.scope,
+          project_path: e.project_path,
+          target: e.target,
+          secret: e.secret,
+          description: e.description,
+        })),
+        queue: { active_tasks: 0, queued_tasks: 0 },
+        custom_instructions: settings.orchestrator_instructions ?? '',
+      };
+      return { capabilities, instructions: renderOrchestratorInstructions(capabilities) };
     },
     listSandboxes: async () => ({
       sandboxes: sandboxes.map((s) => ({ name: s.name, rawLine: s.raw_line })),

@@ -1,5 +1,6 @@
 export * from './db/store.js';
 export * from './vault/secrets.js';
+export * from './vault/shared-env.js';
 export * from './sbx/manager.js';
 export * from './bridge/path-guard.js';
 export * from './bridge/server.js';
@@ -8,5 +9,6 @@ export * from './runner/queue.js';
 export * from './runner/executor.js';
 export * from './runner/oauth.js';
 export * from './mcp/snippets.js';
+export * from './mcp/capabilities.js';
 export * from './mcp/orchestrator.js';
 export * from './server/app.js';

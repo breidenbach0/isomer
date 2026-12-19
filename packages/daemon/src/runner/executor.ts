@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
+import { isReservedEnvName } from '@vm-swarm/shared';
 import type {
   DaemonSettings,
   DelegateTaskInput,
@@ -31,10 +32,16 @@ import {
   projectSandboxName,
   resolveEffectiveNetworkRule,
   SbxManager,
+  taskEnvFilePathInVm,
   taskWorktreePathInVm,
   type SandboxInfo,
 } from '../sbx/manager.js';
 import type { SecretVault } from '../vault/secrets.js';
+import {
+  buildSandboxEnvScript,
+  createSecretRedactor,
+  type SharedEnvService,
+} from '../vault/shared-env.js';
 import { TaskScheduler } from './queue.js';
 
 export class ResourceLimitError extends Error {
@@ -84,6 +91,8 @@ export interface TaskExecutorOptions {
   store: StateStore;
   vault: SecretVault;
   sbx: SbxManager;
+  /** Shared vault variables injected into sandboxes and worker processes. */
+  sharedEnv?: SharedEnvService;
   dataDir?: string;
   nodeBin?: string;
   bridgeEntryScript: string;
@@ -95,6 +104,7 @@ export class TaskExecutor extends EventEmitter {
   private readonly store: StateStore;
   private readonly vault: SecretVault;
   private readonly sbx: SbxManager;
+  private readonly sharedEnv: SharedEnvService | null;
   private readonly dataDir: string;
   private readonly nodeBin: string;
   private readonly bridgeEntryScript: string;
@@ -123,6 +133,7 @@ export class TaskExecutor extends EventEmitter {
     this.store = opts.store;
     this.vault = opts.vault;
     this.sbx = opts.sbx;
+    this.sharedEnv = opts.sharedEnv ?? null;
     this.dataDir = opts.dataDir ?? join(homedir(), '.vm-swarm');
     this.nodeBin = opts.nodeBin ?? process.execPath;
     this.bridgeEntryScript = opts.bridgeEntryScript;
@@ -640,6 +651,9 @@ export class TaskExecutor extends EventEmitter {
     const lockdownDir = join(this.dataDir, 'lockdown', task.id);
     let repoRootInVm = '';
     let taskWorkdir = '';
+    let sandboxEnvFile: string | null = null;
+    // Removes shared secret values from everything this task logs or stores.
+    let redact: (text: string) => string = (text) => text;
 
     try {
       mkdirSync(lockdownDir, { recursive: true });
@@ -724,6 +738,32 @@ export class TaskExecutor extends EventEmitter {
             .join('\n\n')
         : task.prompt;
 
+      const sharedEnv = this.sharedEnv
+        ? await this.sharedEnv.resolveForProject(task.repo_path)
+        : null;
+      const sandboxEnvNames = sharedEnv ? Object.keys(sharedEnv.sandbox).sort() : [];
+      if (sharedEnv) {
+        redact = createSecretRedactor(sharedEnv.secrets);
+        if (sharedEnv.missing.length > 0) {
+          this.log(
+            taskId,
+            'system',
+            `Skipped shared variable(s) with no stored value: ${sharedEnv.missing.join(', ')}`,
+          );
+        }
+        const script = buildSandboxEnvScript(sharedEnv.sandbox);
+        if (script) {
+          const envFile = taskEnvFilePathInVm(taskId);
+          await this.sbx.writeSandboxEnvFile(sandboxName, envFile, script);
+          sandboxEnvFile = envFile;
+          this.log(
+            taskId,
+            'system',
+            `Injected shared variable(s) into sandbox commands: ${sandboxEnvNames.join(', ')}`,
+          );
+        }
+      }
+
       const apiKey =
         profile.auth_mode === 'api_key' ? await this.vault.getSecret(profile.id) : null;
       const adapter = getAdapter(profile.provider);
@@ -738,7 +778,24 @@ export class TaskExecutor extends EventEmitter {
         bridgeEntryScript: this.bridgeEntryScript,
         apiKey,
         binaryPath,
+        sandboxEnvFile,
+        sharedEnvNames: sandboxEnvNames,
       });
+      if (sharedEnv) {
+        const workerNames: string[] = [];
+        for (const [name, value] of Object.entries(sharedEnv.worker)) {
+          if (isReservedEnvName(name)) continue;
+          invocation.env[name] = value;
+          workerNames.push(name);
+        }
+        if (workerNames.length > 0) {
+          this.log(
+            taskId,
+            'system',
+            `Injected shared variable(s) into the worker process: ${workerNames.sort().join(', ')}`,
+          );
+        }
+      }
 
       if (this.cancelledTasks.has(taskId)) {
         throw new Error('Task cancelled');
@@ -767,14 +824,14 @@ export class TaskExecutor extends EventEmitter {
         for (const line of lines) {
           if (!line.trim()) continue;
           if (streamName === 'stderr') {
-            entries.push({ stream: 'stderr', message: line });
+            entries.push({ stream: 'stderr', message: redact(line) });
             continue;
           }
           const parsed = adapter.parseLine(line);
           if (parsed) {
-            entries.push({ stream: parsed.stream, message: parsed.text });
+            entries.push({ stream: parsed.stream, message: redact(parsed.text) });
             if (parsed.finalAssistantText) {
-              lastAssistantText = parsed.finalAssistantText;
+              lastAssistantText = redact(parsed.finalAssistantText);
             }
           }
         }
@@ -829,7 +886,7 @@ export class TaskExecutor extends EventEmitter {
       }
       if (exitCode !== 0) {
         throw new Error(
-          `Worker exited with code ${exitCode}${rawStderr.trim() ? `: ${rawStderr.trim().slice(-500)}` : ''}`,
+          `Worker exited with code ${exitCode}${rawStderr.trim() ? `: ${redact(rawStderr.trim()).slice(-500)}` : ''}`,
         );
       }
 
@@ -874,7 +931,7 @@ export class TaskExecutor extends EventEmitter {
 
       const summary =
         lastAssistantText.trim() ||
-        rawStdoutTail.trim().slice(-2000) ||
+        redact(rawStdoutTail.trim()).slice(-2000) ||
         `Completed with ${fetched.commits.length} commit(s) on ${branchName}.`;
 
       this.emitTaskUpdate(
@@ -890,7 +947,7 @@ export class TaskExecutor extends EventEmitter {
         }),
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redact(err instanceof Error ? err.message : String(err));
       if (!this.cancelledTasks.has(taskId)) {
         this.failTask(taskId, msg);
       }
@@ -899,6 +956,9 @@ export class TaskExecutor extends EventEmitter {
       }
     } finally {
       this.activeProcesses.delete(taskId);
+      if (sandboxEnvFile) {
+        await this.sbx.removeSandboxEnvFile(sandboxName, sandboxEnvFile).catch(() => {});
+      }
       rmSync(lockdownDir, { recursive: true, force: true });
       try {
         this.store.trimTaskLogs(taskId, 5_000);

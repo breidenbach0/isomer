@@ -1,7 +1,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { SbxManager } from '../sbx/manager.js';
+import { VM_BRIDGE_TOOLS } from '@vm-swarm/shared';
+import { SANDBOX_ENV_FILE_RE, SbxManager } from '../sbx/manager.js';
 import { resolveSafeVmPath } from './path-guard.js';
 
 function shellQuote(value: string): string {
@@ -31,17 +32,32 @@ export interface VmBridgeTools {
   vmGitCommit(args: { message: string }): Promise<string>;
 }
 
+export interface VmBridgeOptions {
+  /** Env file inside the sandbox with shared vault variables, sourced before vm_exec. */
+  envFile?: string | null;
+}
+
+/** Prefixes a command so it runs with the task's shared variables exported. */
+export function withSandboxEnv(command: string, envFile: string | null | undefined): string {
+  if (!envFile) return command;
+  if (!SANDBOX_ENV_FILE_RE.test(envFile)) {
+    throw new Error(`Refusing unexpected sandbox env file path: ${envFile}`);
+  }
+  return `if [ -r ${shellQuote(envFile)} ]; then . ${shellQuote(envFile)}; fi\n${command}`;
+}
+
 export function createVmBridgeHandlers(
   sandboxName: string,
   workspaceRoot: string,
   sbx: SbxManager,
+  opts: VmBridgeOptions = {},
 ): VmBridgeTools {
   return {
     async vmExec({ command, workdir, timeout_sec }) {
       const safeWorkdir = workdir
         ? resolveSafeVmPath(workspaceRoot, workdir)
         : workspaceRoot;
-      const res = await sbx.execInSandbox(sandboxName, command, {
+      const res = await sbx.execInSandbox(sandboxName, withSandboxEnv(command, opts.envFile), {
         workdir: safeWorkdir,
         timeoutMs: (timeout_sec ?? 120) * 1000,
       });
@@ -155,8 +171,9 @@ export function createVmBridgeMcpServer(
   sandboxName: string,
   workspaceRoot: string,
   sbx: SbxManager = new SbxManager(),
+  opts: VmBridgeOptions = {},
 ): McpServer {
-  const handlers = createVmBridgeHandlers(sandboxName, workspaceRoot, sbx);
+  const handlers = createVmBridgeHandlers(sandboxName, workspaceRoot, sbx, opts);
   const server = new McpServer({
     name: 'vm_bridge',
     version: '0.1.0',
@@ -164,7 +181,7 @@ export function createVmBridgeMcpServer(
 
   server.tool(
     'vm_exec',
-    'Execute a shell command inside the isolated Docker MicroVM sandbox workspace.',
+    VM_BRIDGE_TOOLS.vm_exec,
     {
       command: z.string().min(1),
       workdir: z.string().optional(),
@@ -181,7 +198,7 @@ export function createVmBridgeMcpServer(
 
   server.tool(
     'vm_read_file',
-    'Read a file inside the isolated MicroVM workspace.',
+    VM_BRIDGE_TOOLS.vm_read_file,
     {
       path: z.string().min(1),
       start_line: z.number().int().min(1).optional(),
@@ -194,7 +211,7 @@ export function createVmBridgeMcpServer(
 
   server.tool(
     'vm_write_file',
-    'Create or overwrite a file inside the isolated MicroVM workspace.',
+    VM_BRIDGE_TOOLS.vm_write_file,
     {
       path: z.string().min(1),
       content: z.string(),
@@ -206,7 +223,7 @@ export function createVmBridgeMcpServer(
 
   server.tool(
     'vm_edit_file',
-    'Replace an exact unique substring in a file inside the isolated MicroVM workspace.',
+    VM_BRIDGE_TOOLS.vm_edit_file,
     {
       path: z.string().min(1),
       old_text: z.string().min(1),
@@ -219,7 +236,7 @@ export function createVmBridgeMcpServer(
 
   server.tool(
     'vm_list_files',
-    'List files inside the isolated MicroVM workspace.',
+    VM_BRIDGE_TOOLS.vm_list_files,
     {
       path: z.string().optional(),
       max_depth: z.number().int().min(1).max(10).optional(),
@@ -231,7 +248,7 @@ export function createVmBridgeMcpServer(
 
   server.tool(
     'vm_search',
-    'Search text/regex inside the isolated MicroVM workspace.',
+    VM_BRIDGE_TOOLS.vm_search,
     {
       pattern: z.string().min(1),
       path: z.string().optional(),
@@ -243,7 +260,7 @@ export function createVmBridgeMcpServer(
 
   server.tool(
     'vm_git_status',
-    'Show git status and diff stat inside the isolated MicroVM workspace.',
+    VM_BRIDGE_TOOLS.vm_git_status,
     {},
     async () => ({
       content: [{ type: 'text', text: await handlers.vmGitStatus() }],
@@ -252,7 +269,7 @@ export function createVmBridgeMcpServer(
 
   server.tool(
     'vm_git_commit',
-    'Stage all changes and create a git commit inside the isolated MicroVM workspace.',
+    VM_BRIDGE_TOOLS.vm_git_commit,
     {
       message: z.string().min(1),
     },
@@ -267,8 +284,9 @@ export function createVmBridgeMcpServer(
 export async function runVmBridgeStdio(
   sandboxName: string,
   workspaceRoot: string,
+  opts: VmBridgeOptions = {},
 ): Promise<void> {
-  const server = createVmBridgeMcpServer(sandboxName, workspaceRoot);
+  const server = createVmBridgeMcpServer(sandboxName, workspaceRoot, new SbxManager(), opts);
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

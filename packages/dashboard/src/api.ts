@@ -1,16 +1,19 @@
 import type {
   BackgroundServiceStatus,
   CreateProfileInput,
+  CreateSharedEnvInput,
   DaemonSettings,
   DelegateTaskInput,
   DetectedCli,
   MonitorSnapshot,
   NetworkPolicy,
   OAuthSessionState,
+  OrchestratorContextResponse,
   Profile,
   RuntimeInstallState,
   RuntimesResponse,
   SandboxRuntime,
+  SharedEnvVar,
   SystemResourcesInfo,
   TaskAttachmentInput,
   TaskFileContentResponse,
@@ -20,6 +23,7 @@ import type {
   TaskRecord,
   TaskTreeResponse,
   UpdateProfileInput,
+  UpdateSharedEnvInput,
 } from '@vm-swarm/shared';
 import { createPreviewApi, isPreviewMode } from './previewApi';
 
@@ -102,6 +106,23 @@ const realApi = {
       method: 'PUT',
       body: JSON.stringify(policy),
     }),
+  listSharedEnv: () => apiFetch<SharedEnvVar[]>('/api/vault/env'),
+  createSharedEnv: (input: CreateSharedEnvInput) =>
+    apiFetch<SharedEnvVar>('/api/vault/env', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateSharedEnv: (id: string, patch: UpdateSharedEnvInput) =>
+    apiFetch<SharedEnvVar>(`/api/vault/env/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteSharedEnv: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/vault/env/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  getOrchestratorContext: () =>
+    apiFetch<OrchestratorContextResponse>('/api/orchestrator/context'),
   getService: () => apiFetch<BackgroundServiceStatus>('/api/service'),
   installService: () =>
     apiFetch<BackgroundServiceStatus>('/api/service/install', { method: 'POST', body: '{}' }),
