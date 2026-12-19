@@ -310,14 +310,14 @@
 
       /* Interactive Live App Preview */
       .preview-section {
-        padding: 16px 0 64px;
+        padding: 12px 0 72px;
       }
 
       .preview-container {
         width: 100%;
-        max-width: 1200px;
+        max-width: 1480px;
         margin: 0 auto;
-        padding: 0 24px;
+        padding: 0 16px;
       }
 
       .preview-window {
@@ -404,8 +404,7 @@
 
       .preview-frame {
         width: 100%;
-        height: min(700px, 78vh);
-        min-height: 580px;
+        height: clamp(720px, 86vh, 900px);
         border: 0;
         display: block;
         background: var(--bg);
@@ -521,7 +520,7 @@
       /* Responsive */
       @media (max-width: 900px) {
         .preview-frame {
-          height: 640px;
+          height: 680px;
         }
       }
 
