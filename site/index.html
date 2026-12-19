@@ -328,80 +328,6 @@
         box-shadow: 0 32px 96px -36px rgba(0, 0, 0, 0.9);
       }
 
-      .preview-bar {
-        height: 44px;
-        padding: 0 12px;
-        background: var(--sidebar);
-        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        overflow-x: auto;
-      }
-
-      .preview-pills {
-        display: flex;
-        align-items: center;
-        gap: 4px;
-        flex-wrap: nowrap;
-      }
-
-      .preview-pill {
-        appearance: none;
-        border: 1px solid transparent;
-        background: transparent;
-        color: var(--muted);
-        font-size: 12px;
-        font-weight: 500;
-        padding: 5px 10px;
-        border-radius: 7px;
-        cursor: pointer;
-        white-space: nowrap;
-        transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
-      }
-
-      .preview-pill:hover {
-        color: var(--fg);
-        background: rgba(255, 255, 255, 0.05);
-      }
-
-      .preview-pill.active {
-        color: var(--fg);
-        background: rgba(255, 255, 255, 0.09);
-        border-color: rgba(255, 255, 255, 0.12);
-      }
-
-      .preview-actions {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        flex-shrink: 0;
-      }
-
-      .preview-action {
-        appearance: none;
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        border: 1px solid var(--border);
-        background: var(--card);
-        color: var(--text);
-        font-size: 11.5px;
-        font-weight: 500;
-        padding: 5px 10px;
-        border-radius: 7px;
-        cursor: pointer;
-        white-space: nowrap;
-        transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
-      }
-
-      .preview-action:hover {
-        border-color: var(--border-strong);
-        color: var(--fg);
-        background: var(--card-active);
-      }
-
       .preview-frame {
         width: 100%;
         height: clamp(720px, 86vh, 900px);
@@ -621,26 +547,6 @@
       <section class="preview-section" id="preview">
         <div class="preview-container">
           <div class="preview-window" aria-label="Interactive Isomer app preview">
-            <div class="preview-bar">
-              <div class="preview-pills" role="tablist" aria-label="Preview views">
-                <button class="preview-pill active" type="button" data-preview-view="thread">Thread</button>
-                <button class="preview-pill" type="button" data-preview-view="overview">Overview</button>
-                <button class="preview-pill" type="button" data-preview-view="projects">Projects</button>
-                <button class="preview-pill" type="button" data-preview-view="artifacts">Artifacts</button>
-                <button class="preview-pill" type="button" data-preview-view="settings">Settings</button>
-                <button class="preview-pill" type="button" data-preview-view="wizard">Setup Wizard</button>
-              </div>
-              <div class="preview-actions">
-                <button class="preview-action" type="button" id="preview-reset" title="Reset interactive preview">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-                  <span>Reset</span>
-                </button>
-                <a class="preview-action" href="./app/?preview=1" target="_blank" rel="noopener noreferrer">
-                  <span>Fullscreen</span>
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M7 7h10v10"/></svg>
-                </a>
-              </div>
-            </div>
             <iframe
               id="isomer-preview"
               class="preview-frame"
@@ -788,40 +694,6 @@
             copyLabel.textContent = 'Copy';
           }
         });
-
-        // Sync quick-jump pills with embedded real Isomer app
-        const frame = document.getElementById('isomer-preview');
-        const resetBtn = document.getElementById('preview-reset');
-        const pills = Array.from(document.querySelectorAll('.preview-pill[data-preview-view]'));
-
-        function setActivePill(view) {
-          pills.forEach((pill) => {
-            pill.classList.toggle('active', pill.dataset.previewView === view);
-          });
-        }
-
-        pills.forEach((pill) => {
-          pill.addEventListener('click', () => {
-            const view = pill.dataset.previewView;
-            setActivePill(view);
-            if (frame && frame.contentWindow) {
-              frame.contentWindow.postMessage({ type: 'isomer-preview-nav', view }, '*');
-            }
-          });
-        });
-
-        window.addEventListener('message', (e) => {
-          if (e.data && e.data.type === 'isomer-preview-state' && e.data.view) {
-            setActivePill(e.data.view);
-          }
-        });
-
-        if (resetBtn && frame) {
-          resetBtn.addEventListener('click', () => {
-            frame.src = './app/?preview=1';
-            setActivePill('thread');
-          });
-        }
       })();
     </script>
   </body>

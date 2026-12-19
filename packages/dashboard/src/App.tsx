@@ -43,7 +43,7 @@ import {
 import { loadLanguage, saveLanguage, t, type Language } from './i18n';
 
 type Tab = 'threads' | 'projects' | 'artifacts' | 'settings';
-type PreviewView = 'thread' | 'overview' | 'projects' | 'artifacts' | 'settings' | 'wizard';
+type PreviewView = 'thread' | 'overview' | 'projects' | 'artifacts';
 
 function getInitialPreviewView(): PreviewView {
   if (typeof window === 'undefined') return 'thread';
@@ -52,9 +52,7 @@ function getInitialPreviewView(): PreviewView {
     raw === 'thread' ||
     raw === 'overview' ||
     raw === 'projects' ||
-    raw === 'artifacts' ||
-    raw === 'settings' ||
-    raw === 'wizard'
+    raw === 'artifacts'
   ) {
     return raw;
   }
@@ -84,16 +82,13 @@ export function App() {
     [previewMode],
   );
   const [ready, setReady] = useState(false);
-  const [showWelcome, setShowWelcome] = useState(
-    previewMode ? initialPreviewView === 'wizard' : true,
-  );
+  const [showWelcome, setShowWelcome] = useState(previewMode ? false : true);
   const [uninstalled, setUninstalled] = useState(false);
   const [language, setLanguage] = useState<Language>(() => loadLanguage());
   const [tab, setTab] = useState<Tab>(() => {
     if (!previewMode) return 'threads';
     if (initialPreviewView === 'projects') return 'projects';
     if (initialPreviewView === 'artifacts') return 'artifacts';
-    if (initialPreviewView === 'settings') return 'settings';
     return 'threads';
   });
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
@@ -316,7 +311,7 @@ export function App() {
     void refreshAll()
       .then((res) => {
         if (previewMode) {
-          setShowWelcome(initialPreviewView === 'wizard' || res.profiles.length === 0);
+          setShowWelcome(false);
         } else {
           setShowWelcome(res.profiles.length === 0);
         }
@@ -352,52 +347,7 @@ export function App() {
     });
 
     return () => es.close();
-  }, [refreshAll, previewMode, initialPreviewView]);
-
-  useEffect(() => {
-    if (!previewMode) return;
-    const onMessage = (e: MessageEvent) => {
-      const data = e.data as { type?: string; view?: PreviewView } | null;
-      if (!data || data.type !== 'isomer-preview-nav' || !data.view) return;
-      const view = data.view;
-      setUninstalled(false);
-      if (view === 'wizard') {
-        setShowWelcome(true);
-      } else if (view === 'thread') {
-        setShowWelcome(false);
-        setTab('threads');
-        setSelectedTaskId('demo_9f2a');
-      } else if (view === 'overview') {
-        setShowWelcome(false);
-        setTab('threads');
-        setSelectedTaskId(null);
-      } else if (view === 'projects') {
-        setShowWelcome(false);
-        setTab('projects');
-        setExpandedProjects({ '~/microvm-orchestrator': true });
-      } else if (view === 'artifacts') {
-        setShowWelcome(false);
-        setTab('artifacts');
-      } else if (view === 'settings') {
-        setShowWelcome(false);
-        setSettingsSection('general');
-        setTab('settings');
-      }
-    };
-    window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
-  }, [previewMode]);
-
-  useEffect(() => {
-    if (!previewMode || window.parent === window) return;
-    let activeView: PreviewView = 'overview';
-    if (showWelcome) activeView = 'wizard';
-    else if (tab === 'settings') activeView = 'settings';
-    else if (tab === 'artifacts') activeView = 'artifacts';
-    else if (tab === 'projects') activeView = 'projects';
-    else if (selectedTaskId) activeView = 'thread';
-    window.parent.postMessage({ type: 'isomer-preview-state', view: activeView }, '*');
-  }, [previewMode, showWelcome, tab, selectedTaskId]);
+  }, [refreshAll, previewMode]);
 
   function openSettings(section: SettingsSection = 'general') {
     setSettingsSection(section);
@@ -642,38 +592,40 @@ export function App() {
                 {t(language, 'artifacts')}
               </button>
 
-              <button
-                type="button"
-                onClick={() => setShowWelcome(true)}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04] transition-colors cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                {t(language, 'setupWizard')}
-              </button>
-
               {!previewMode && (
-                <button
-                  type="button"
-                  onClick={toggleDemo}
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                    demoEnabled
-                      ? 'bg-indigo-500/15 text-indigo-300'
-                      : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'
-                  }`}
-                >
-                  <FlaskConical className="w-3.5 h-3.5" />
-                  Demo {demoEnabled ? 'ON' : 'OFF'}
-                </button>
-              )}
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowWelcome(true)}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04] transition-colors cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    {t(language, 'setupWizard')}
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => openSettings('general')}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04] transition-colors cursor-pointer"
-              >
-                <Settings className="w-3.5 h-3.5" />
-                {t(language, 'settings')}
-              </button>
+                  <button
+                    type="button"
+                    onClick={toggleDemo}
+                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                      demoEnabled
+                        ? 'bg-indigo-500/15 text-indigo-300'
+                        : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'
+                    }`}
+                  >
+                    <FlaskConical className="w-3.5 h-3.5" />
+                    Demo {demoEnabled ? 'ON' : 'OFF'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openSettings('general')}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04] transition-colors cursor-pointer"
+                  >
+                    <Settings className="w-3.5 h-3.5" />
+                    {t(language, 'settings')}
+                  </button>
+                </>
+              )}
             </nav>
           </div>
 
@@ -898,50 +850,52 @@ export function App() {
             {tab === 'artifacts' && <div className="flex-1" />}
           </div>
 
-          {/* Utility Controls */}
-          <div className="hidden md:block px-3 pt-2.5 pb-1 border-t border-white/[0.06] space-y-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowWelcome(true)}
-              className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] transition-colors cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-              <span>{t(language, 'setupWizard')}</span>
-            </button>
-            {!previewMode && (
-              <button
-                type="button"
-                onClick={toggleDemo}
-                className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] transition-colors cursor-pointer"
-              >
-                <span className="flex items-center gap-2.5">
-                  <FlaskConical className="w-3.5 h-3.5 shrink-0" />
-                  <span>{t(language, 'demoThreads')}</span>
-                </span>
-                <span
-                  className={`px-1.5 py-0.5 rounded text-xs font-mono ${
-                    demoEnabled
-                      ? 'bg-indigo-500/20 text-indigo-300'
-                      : 'bg-white/[0.05] text-zinc-500'
-                  }`}
+          {!previewMode && (
+            <>
+              {/* Utility Controls */}
+              <div className="hidden md:block px-3 pt-2.5 pb-1 border-t border-white/[0.06] space-y-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowWelcome(true)}
+                  className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] transition-colors cursor-pointer"
                 >
-                  {demoEnabled ? 'ON' : 'OFF'}
-                </span>
-              </button>
-            )}
-          </div>
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t(language, 'setupWizard')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleDemo}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <FlaskConical className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t(language, 'demoThreads')}</span>
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-xs font-mono ${
+                      demoEnabled
+                        ? 'bg-indigo-500/20 text-indigo-300'
+                        : 'bg-white/[0.05] text-zinc-500'
+                    }`}
+                  >
+                    {demoEnabled ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+              </div>
 
-          {/* Clean Settings Button ONLY (gear icon + label) */}
-          <div className="hidden md:block p-3 pt-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => openSettings('general')}
-              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-zinc-300 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors cursor-pointer"
-            >
-              <Settings className="w-4 h-4 text-zinc-400 shrink-0" />
-              <span>{t(language, 'settings')}</span>
-            </button>
-          </div>
+              {/* Clean Settings Button ONLY (gear icon + label) */}
+              <div className="hidden md:block p-3 pt-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => openSettings('general')}
+                  className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-zinc-300 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors cursor-pointer"
+                >
+                  <Settings className="w-4 h-4 text-zinc-400 shrink-0" />
+                  <span>{t(language, 'settings')}</span>
+                </button>
+              </div>
+            </>
+          )}
         </aside>
       )}
 
@@ -959,7 +913,9 @@ export function App() {
               await refreshAll();
             }}
             onSelectTaskLogs={loadTaskLogs}
-            onOpenConnect={() => openSettings('mcp')}
+            onOpenConnect={() => {
+              if (!previewMode) openSettings('mcp');
+            }}
             demoFilesByTask={demoState.filesByTask}
             demoProcsByTask={demoState.procsByTask}
             demoTreeByTask={demoState.treeByTask}
