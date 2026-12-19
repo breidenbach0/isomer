@@ -37,6 +37,70 @@ export interface CliAdapter {
   ): { command: string; args: string[]; env: NodeJS.ProcessEnv; initialStdin?: string };
 }
 
+const BASE_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'LANG',
+  'LANGUAGE',
+  'TERM',
+  'COLORTERM',
+  'NO_COLOR',
+  'TMPDIR',
+  'TZ',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'ALL_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+  'all_proxy',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'DOCKER_HOST',
+  'DOCKER_CONTEXT',
+  'DOCKER_CONFIG',
+  'COLIMA_HOME',
+]);
+const BASE_ENV_PREFIXES = ['LC_', 'XDG_', 'ISOMER_', 'VM_SWARM_'];
+const PROVIDER_ENV_PREFIXES: Record<ProviderId, string[]> = {
+  claude: ['ANTHROPIC_', 'CLAUDE_', 'AWS_', 'GOOGLE_', 'CLOUD_ML_'],
+  codex: ['OPENAI_', 'CODEX_', 'AZURE_'],
+  gemini: ['GEMINI_', 'GOOGLE_', 'CLOUD_ML_'],
+};
+
+/**
+ * Environment for a delegated worker CLI. Workers read untrusted repository
+ * content, so they get only what the CLI needs to start and authenticate, not
+ * every secret exported in the daemon's shell (database URLs, cloud keys for
+ * other providers, CI tokens, ...). Extra variables can be passed through by
+ * listing their names in ISOMER_WORKER_ENV_PASSTHROUGH (comma-separated).
+ */
+export function buildWorkerEnv(
+  provider: ProviderId,
+  source: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const extra = new Set(
+    (source.ISOMER_WORKER_ENV_PASSTHROUGH ?? '')
+      .split(',')
+      .map((name) => name.trim())
+      .filter(Boolean),
+  );
+  const prefixes = [...BASE_ENV_PREFIXES, ...PROVIDER_ENV_PREFIXES[provider]];
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    if (BASE_ENV_KEYS.has(key) || extra.has(key) || prefixes.some((p) => key.startsWith(p))) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
 export function buildWorkerPrompt(
   userPrompt: string,
   sandboxName: string,

@@ -52,4 +52,27 @@ describe('SecretVault', () => {
     await vault.deleteSecret('prof_k');
     expect(await vault.getSecret('prof_k')).toBeNull();
   });
+
+  it('stores keychain secrets via stdin so they never appear in process arguments', async () => {
+    const store = new Map<string, string>();
+    const argvSeen: string[] = [];
+    const vault = new MacOsKeychainVault(async (args, stdin) => {
+      argvSeen.push(...args);
+      if (args[0] === '-i' && stdin) {
+        const m = /-a (\S+) -w (\S+)/.exec(stdin);
+        if (m) store.set(m[1], m[2]);
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === 'find-generic-password') {
+        const val = store.get(args[args.indexOf('-a') + 1]);
+        if (!val) throw new Error('not found');
+        return { stdout: `${val}\n`, stderr: '' };
+      }
+      throw new Error(`unexpected args: ${args.join(' ')}`);
+    });
+
+    await vault.setSecret('prof_k', 'sk-ant-api03-secret_value');
+    expect(await vault.getSecret('prof_k')).toBe('sk-ant-api03-secret_value');
+    expect(argvSeen).not.toContain('sk-ant-api03-secret_value');
+  });
 });

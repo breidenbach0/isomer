@@ -19,7 +19,23 @@ const BREW_CANDIDATES = ['/opt/homebrew/bin/brew', '/usr/local/bin/brew'];
 
 const TRYCLOUDFLARE_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 
+const binaryCache = new Map<string, { path: string | null; at: number }>();
+
+/** Cached lookup: status endpoints are polled and should not rescan PATH each time. */
 function findBinary(candidates: string[], fallback: string): string | null {
+  const cached = binaryCache.get(fallback);
+  if (cached) {
+    const stillValid = cached.path
+      ? existsSync(cached.path)
+      : Date.now() - cached.at < 5_000;
+    if (stillValid) return cached.path;
+  }
+  const found = scanForBinary(candidates, fallback);
+  binaryCache.set(fallback, { path: found, at: Date.now() });
+  return found;
+}
+
+function scanForBinary(candidates: string[], fallback: string): string | null {
   for (const path of candidates) {
     if (existsSync(path)) return path;
   }

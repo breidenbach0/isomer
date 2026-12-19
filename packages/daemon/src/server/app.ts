@@ -4,18 +4,20 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
 import { cpus, freemem, homedir, loadavg, totalmem } from 'node:os';
-import { basename, extname, join, normalize, resolve, sep } from 'node:path';
+import { basename, extname, join, resolve, sep } from 'node:path';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   ContinueTaskSchema,
@@ -40,7 +42,7 @@ import {
 import { buildConnectSnippets } from '../mcp/snippets.js';
 import { ResourceLimitError, TaskExecutor } from '../runner/executor.js';
 import { OAuthSessionManager } from '../runner/oauth.js';
-import { defaultCommandRunner, SbxManager } from '../sbx/manager.js';
+import { defaultCommandRunner, isSafeSandboxName, SbxManager } from '../sbx/manager.js';
 import { detectRuntimes, RuntimeInstaller } from '../sbx/runtimes.js';
 import { createDefaultSecretVault, type SecretVault } from '../vault/secrets.js';
 import {
@@ -65,7 +67,6 @@ const EXTERNAL_ALLOWED_PATHS = new Set([
   '/.well-known/oauth-authorization-server',
   '/oauth/register',
   '/oauth/authorize',
-  '/oauth/authorize/decision',
   '/oauth/token',
   '/mcp',
 ]);
@@ -80,14 +81,113 @@ const MIME_TYPES: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'HttpError';
   }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
+}
+
+const BODY_LIMIT_OAUTH = 64 * 1024;
+const BODY_LIMIT_DEFAULT = 1024 * 1024;
+const BODY_LIMIT_MCP = 4 * 1024 * 1024;
+// Follow-up prompts may carry up to 10 attachments of 2 MB each.
+const BODY_LIMIT_ATTACHMENTS = 32 * 1024 * 1024;
+
+async function readBody(req: IncomingMessage, limitBytes: number): Promise<string> {
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > limitBytes) {
+    throw new HttpError(413, 'Request body too large');
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer);
+    total += buf.length;
+    if (total > limitBytes) {
+      throw new HttpError(413, 'Request body too large');
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString('utf8').trim();
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+  limitBytes = BODY_LIMIT_DEFAULT,
+): Promise<unknown> {
+  const raw = await readBody(req, limitBytes);
   if (!raw) return {};
-  return JSON.parse(raw);
+  // Requiring a JSON content type forces a CORS preflight for cross-origin
+  // browser requests, so a web page cannot post to this API with a "simple" form.
+  const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+  if (!/^application\/(?:[a-z0-9.+-]+\+)?json\b/.test(contentType)) {
+    throw new HttpError(415, 'Content-Type must be application/json');
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, 'Request body is not valid JSON');
+  }
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+// Headers a tunnel or reverse proxy adds when relaying a remote client.
+const FORWARDING_HEADERS = [
+  'cf-connecting-ip',
+  'cf-ray',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-real-ip',
+  'forwarded',
+  'via',
+  'tailscale-user-login',
+];
+
+/** Parses and validates an OAuth redirect URI: https, or http on loopback only. */
+function parseRedirectUri(value: unknown): URL | null {
+  if (typeof value !== 'string' || value.length > 2000) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return null;
+  }
+  if (parsed.hash) return null;
+  if (parsed.protocol === 'https:') return parsed;
+  if (parsed.protocol === 'http:' && LOOPBACK_HOSTNAMES.has(parsed.hostname)) return parsed;
+  return null;
+}
+
+/** Exact match, except that loopback redirects may use any port (RFC 8252 §7.3). */
+function redirectUriMatches(registered: string, requested: URL): boolean {
+  if (registered === requested.toString() || registered === requested.href) return true;
+  const reg = parseRedirectUri(registered);
+  if (!reg) return false;
+  if (reg.href === requested.href) return true;
+  return (
+    reg.protocol === 'http:' &&
+    requested.protocol === 'http:' &&
+    LOOPBACK_HOSTNAMES.has(reg.hostname) &&
+    reg.hostname === requested.hostname &&
+    reg.pathname === requested.pathname &&
+    reg.search === requested.search
+  );
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -125,7 +225,13 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
   const host = opts.host ?? DEFAULT_DAEMON_HOST;
   const port = opts.port ?? DEFAULT_DAEMON_PORT;
   const dataDir = opts.dataDir ?? join(homedir(), '.vm-swarm');
-  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  try {
+    // Holds the task database (prompts, logs), tokens and the vault.
+    chmodSync(dataDir, 0o700);
+  } catch {
+    // best effort (e.g. directory owned by another user)
+  }
 
   const store = opts.store ?? new StateStore(join(dataDir, 'state.db'));
   const vault = opts.vault ?? createDefaultSecretVault(dataDir);
@@ -146,7 +252,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
   const tunnel = new HttpsTunnelManager();
   const serviceDisabledFile = join(dataDir, 'service-disabled.flag');
 
-  async function buildMonitorSnapshot(): Promise<MonitorSnapshot> {
+  async function buildMonitorSnapshot(fresh = false): Promise<MonitorSnapshot> {
     const totalCpus = Math.max(1, cpus().length);
     const totalMemoryMb = Math.round(totalmem() / (1024 * 1024));
     const freeMemoryMb = Math.round(freemem() / (1024 * 1024));
@@ -154,13 +260,15 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
     const memoryPct =
       totalMemoryMb > 0 ? Math.min(100, Math.round((usedMemoryMb / totalMemoryMb) * 100)) : 0;
     const load1m = Math.round((loadavg()[0] ?? 0) * 100) / 100;
-    const tasks = store.listTasks(500);
-    const activeStatuses = new Set(['provisioning', 'running', 'fetching']);
-    const activeTasks = tasks.filter((t) => activeStatuses.has(t.status)).length;
-    const queuedTasks = tasks.filter((t) => t.status === 'queued').length;
+    const counts = store.countTasksByStatus();
+    const activeTasks =
+      (counts.byStatus.provisioning ?? 0) +
+      (counts.byStatus.running ?? 0) +
+      (counts.byStatus.fetching ?? 0);
+    const queuedTasks = counts.byStatus.queued ?? 0;
     const settings = store.getSettings();
     const reaper = executor.getReaperStats();
-    const sandboxes = await executor.getMonitorSandboxes();
+    const sandboxes = await executor.getMonitorSandboxes({ fresh });
 
     return {
       timestamp: new Date().toISOString(),
@@ -178,7 +286,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
         rss_mb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
         active_tasks: activeTasks,
         queued_tasks: queuedTasks,
-        total_tasks: tasks.length,
+        total_tasks: counts.total,
         max_concurrent_vms: settings.max_concurrent_vms,
         total_ram_budget_mb:
           settings.total_ram_budget_mb ?? settings.max_concurrent_vms * settings.vm_memory_mb,
@@ -195,36 +303,62 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
     };
   }
   const customHttpsFile = join(dataDir, 'custom-https-url.txt');
-  const oauthClients = new Map<string, string>();
-  const oauthPending = new Map<
-    string,
-    {
-      clientId: string;
-      redirectUri: string;
-      state: string;
-      codeChallenge: string;
-      codeChallengeMethod: string;
-      expiresAt: number;
+  // ---- MCP connector OAuth state -------------------------------------------
+  const OAUTH_TOKEN_TTL_MS = 30 * 86_400_000;
+  const MAX_OAUTH_CLIENTS = 200;
+  const MAX_OAUTH_PENDING = 100;
+  const MAX_OAUTH_TOKENS = 500;
+
+  interface OAuthClient {
+    name: string;
+    redirect_uris: string[];
+    created_at: number;
+  }
+  interface OAuthGrant {
+    clientId: string;
+    redirectUri: string;
+    state: string;
+    codeChallenge: string;
+    expiresAt: number;
+  }
+
+  // Registered clients survive restarts: remote MCP clients keep their client_id.
+  const oauthClientsFile = join(dataDir, 'mcp-oauth-clients.json');
+  const oauthClients = new Map<string, OAuthClient>();
+  if (existsSync(oauthClientsFile)) {
+    try {
+      const saved = JSON.parse(readFileSync(oauthClientsFile, 'utf8')) as Record<string, OAuthClient>;
+      for (const [id, client] of Object.entries(saved ?? {})) {
+        if (client && typeof client.name === 'string' && Array.isArray(client.redirect_uris)) {
+          oauthClients.set(id, {
+            name: client.name,
+            redirect_uris: client.redirect_uris.filter((u) => typeof u === 'string'),
+            created_at: Number(client.created_at) || 0,
+          });
+        }
+      }
+    } catch {
+      // ignore corrupted client file
     }
-  >();
-  const oauthCodes = new Map<
-    string,
-    {
-      clientId: string;
-      redirectUri: string;
-      codeChallenge: string;
-      codeChallengeMethod: string;
-      expiresAt: number;
-    }
-  >();
+  }
+  const oauthPending = new Map<string, OAuthGrant>();
+  const oauthCodes = new Map<string, OAuthGrant>();
+
+  // Access tokens are stored as SHA-256 hashes with an expiry, never in clear text.
   const oauthTokensFile = join(dataDir, 'mcp-oauth-tokens.json');
-  const oauthTokens = new Set<string>();
+  const oauthTokens = new Map<string, number>();
   if (existsSync(oauthTokensFile)) {
     try {
       const saved = JSON.parse(readFileSync(oauthTokensFile, 'utf8')) as unknown;
-      if (Array.isArray(saved)) {
-        for (const tok of saved) {
-          if (typeof tok === 'string' && tok.trim()) oauthTokens.add(tok);
+      // The pre-hash format (a plain array of tokens) is deliberately not
+      // migrated: those tokens never expired and could be minted without the
+      // owner's approval, so connectors must re-authorize once.
+      if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+        const tokens = (saved as { tokens?: Record<string, unknown> }).tokens ?? {};
+        for (const [hash, expiresAt] of Object.entries(tokens)) {
+          if (typeof expiresAt === 'number' && expiresAt > Date.now()) {
+            oauthTokens.set(hash, expiresAt);
+          }
         }
       }
     } catch {
@@ -232,19 +366,101 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
     }
   }
 
-  function persistOAuthTokens(): void {
+  function writePrivateJson(file: string, payload: unknown): void {
     try {
-      writeFileSync(oauthTokensFile, JSON.stringify(Array.from(oauthTokens), null, 2), {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
+      writeFileSync(file, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+      chmodSync(file, 0o600);
     } catch {
       // ignore write errors
     }
   }
 
-  function isExternalRequest(req: IncomingMessage): boolean {
-    return Boolean(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']);
+  function persistOAuthTokens(): void {
+    writePrivateJson(oauthTokensFile, { v: 2, tokens: Object.fromEntries(oauthTokens) });
+  }
+
+  function persistOAuthClients(): void {
+    writePrivateJson(oauthClientsFile, Object.fromEntries(oauthClients));
+  }
+
+  /** Drops expired entries, then the oldest ones until the map fits `max`. */
+  function boundMap<V>(map: Map<string, V>, max: number, isExpired?: (v: V) => boolean): void {
+    if (isExpired) {
+      for (const [key, value] of map) {
+        if (isExpired(value)) map.delete(key);
+      }
+    }
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  function isValidAccessToken(token: string): boolean {
+    if (!token) return false;
+    const hash = sha256Hex(token);
+    const expiresAt = oauthTokens.get(hash);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= Date.now()) {
+      oauthTokens.delete(hash);
+      persistOAuthTokens();
+      return false;
+    }
+    return true;
+  }
+
+  let boundPort = port;
+  function localAuthorities(): Set<string> {
+    const set = new Set<string>();
+    for (const name of ['127.0.0.1', 'localhost', '[::1]', host.toLowerCase()]) {
+      set.add(`${name}:${boundPort}`);
+    }
+    return set;
+  }
+  // Binding to a specific non-loopback address is an explicit opt-in to serve that network.
+  const hostIsWildcard = host === '0.0.0.0' || host === '::';
+  const servesNonLoopback = !hostIsWildcard && !LOOPBACK_HOSTNAMES.has(host.toLowerCase());
+
+  /**
+   * A request is "local" (may use the dashboard and the unauthenticated API)
+   * only when it provably comes from this machine and addresses the daemon by
+   * its own name. Everything else — tunnel traffic, reverse proxies that add no
+   * forwarding headers, DNS-rebinding pages whose Host is an attacker domain —
+   * is treated as external and limited to the OAuth endpoints and token-gated /mcp.
+   */
+  function isLocalRequest(req: IncomingMessage): boolean {
+    for (const header of FORWARDING_HEADERS) {
+      if (req.headers[header] !== undefined) return false;
+    }
+    const hostHeader = String(req.headers.host ?? '').toLowerCase();
+    if (!localAuthorities().has(hostHeader)) return false;
+    if (!servesNonLoopback && !LOOPBACK_ADDRESSES.has(req.socket.remoteAddress ?? '')) {
+      return false;
+    }
+    return true;
+  }
+
+  /** Blocks cross-site browser requests (CSRF) to state-changing local endpoints. */
+  function isCrossSiteBrowserRequest(req: IncomingMessage): boolean {
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      let authority = '';
+      try {
+        const parsed = new URL(origin);
+        authority = parsed.protocol === 'http:' ? parsed.host.toLowerCase() : '';
+      } catch {
+        authority = '';
+      }
+      if (!localAuthorities().has(authority)) return true;
+    }
+    const fetchSite = req.headers['sec-fetch-site'];
+    return fetchSite === 'cross-site' || fetchSite === 'same-site';
+  }
+
+  function localOrigin(): string {
+    const name = hostIsWildcard ? '127.0.0.1' : host;
+    return `http://${name}:${boundPort}`;
   }
 
   function resolvePublicOrigin(req: IncomingMessage): string {
@@ -259,9 +475,100 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
         String(req.headers['x-forwarded-host'] ?? '')
           .split(',')[0]
           ?.trim() || String(req.headers.host ?? '').trim();
-      if (fwdHost) return `https://${fwdHost}`;
+      if (/^[a-zA-Z0-9.-]+(:\d+)?$/.test(fwdHost)) return `https://${fwdHost}`;
     }
-    return `http://${host}:${port}`;
+    return `http://${host}:${boundPort}`;
+  }
+
+  const OAUTH_PAGE_STYLE = `
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#09090b;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;padding:24px;}
+    .card{width:100%;max-width:440px;background:#111114;border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:28px;box-sizing:border-box;}
+    h1{margin:0 0 8px;font-size:18px;font-weight:600;}
+    p{margin:0 0 18px;font-size:13px;line-height:1.5;color:#a1a1aa;}
+    .meta{background:#09090b;border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:12px;margin-bottom:20px;font-size:12px;color:#d4d4d8;}
+    .meta div+div{margin-top:6px;}
+    .label{color:#71717a;}
+    code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#f4f4f5;word-break:break-all;}
+    .actions{display:flex;gap:10px;}
+    button,a.button{flex:1;padding:10px 14px;border-radius:10px;font-size:13px;font-weight:500;cursor:pointer;border:1px solid rgba(255,255,255,.12);text-align:center;text-decoration:none;display:block;}
+    .approve{background:#f4f4f5;color:#09090b;border-color:#f4f4f5;}
+    .deny{background:transparent;color:#d4d4d8;}`;
+
+  function sendHtml(res: ServerResponse, status: number, title: string, body: string): void {
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(title)}</title>
+  <style>${OAUTH_PAGE_STYLE}
+  </style>
+</head>
+<body>
+  <div class="card">
+${body}
+  </div>
+</body>
+</html>`;
+    res.writeHead(status, {
+      'content-type': 'text/html; charset=utf-8',
+      'content-length': Buffer.byteLength(html),
+      'cache-control': 'no-store',
+      'x-frame-options': 'DENY',
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+      'referrer-policy': 'no-referrer',
+    });
+    res.end(html);
+  }
+
+  function sendConsentPage(res: ServerResponse, nonce: string, pending: OAuthGrant): void {
+    const client = oauthClients.get(pending.clientId);
+    const redirect = new URL(pending.redirectUri);
+    sendHtml(
+      res,
+      200,
+      'Authorize Isomer Connector',
+      `    <h1>Connect Isomer MCP</h1>
+    <p>An MCP client is requesting access to your Isomer sandbox orchestrator. It will be able to list your profiles and run agent tasks in your repositories. Only approve if you just started connecting this client yourself.</p>
+    <div class="meta">
+      <div><span class="label">Client:</span> <code>${escapeHtml(client?.name ?? pending.clientId)}</code></div>
+      <div><span class="label">Sends you back to:</span> <code>${escapeHtml(redirect.origin)}</code></div>
+    </div>
+    <form method="POST" action="/oauth/authorize/decision" class="actions">
+      <input type="hidden" name="nonce" value="${escapeHtml(nonce)}" />
+      <button type="submit" name="decision" value="deny" class="deny">Deny</button>
+      <button type="submit" name="decision" value="approve" class="approve">Approve</button>
+    </form>`,
+    );
+  }
+
+  // Built dashboard assets, cached in memory and revalidated by mtime.
+  const staticCache = new Map<string, { mtimeMs: number; size: number; body: Buffer; etag: string }>();
+  const dashboardRoot = opts.dashboardDistDir ? resolve(opts.dashboardDistDir) : null;
+
+  async function loadStaticFile(
+    filePath: string,
+  ): Promise<{ body: Buffer; etag: string } | null> {
+    try {
+      const info = await stat(filePath);
+      if (!info.isFile()) return null;
+      const cached = staticCache.get(filePath);
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+        return cached;
+      }
+      const body = await readFile(filePath);
+      const entry = {
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        body,
+        etag: `"${info.size.toString(16)}-${Math.floor(info.mtimeMs).toString(16)}"`,
+      };
+      if (staticCache.size > 500) staticCache.clear();
+      staticCache.set(filePath, entry);
+      return entry;
+    } catch {
+      return null;
+    }
   }
 
   const server = createServer(async (req, res) => {
@@ -282,11 +589,20 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
       }
 
       // External tunnel/proxy firewall: expose only OAuth 2.1 + protected /mcp
-      const external = isExternalRequest(req);
+      const external = !isLocalRequest(req);
       if (external && !EXTERNAL_ALLOWED_PATHS.has(pathname)) {
         sendJson(res, 403, {
           error: 'Local API and dashboard are only accessible from localhost.',
         });
+        return;
+      }
+      if (
+        !external &&
+        method !== 'GET' &&
+        method !== 'HEAD' &&
+        isCrossSiteBrowserRequest(req)
+      ) {
+        sendJson(res, 403, { error: 'Cross-site requests to the local API are not allowed.' });
         return;
       }
 
@@ -314,23 +630,50 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
           response_types_supported: ['code'],
           grant_types_supported: ['authorization_code'],
           token_endpoint_auth_methods_supported: ['none'],
-          code_challenge_methods_supported: ['S256', 'plain'],
+          code_challenge_methods_supported: ['S256'],
         });
         return;
       }
 
       if (method === 'POST' && pathname === '/oauth/register') {
-        const body = (await readJsonBody(req)) as Record<string, unknown>;
-        const clientId = `isomer_client_${randomUUID().slice(0, 12)}`;
+        const body = (await readJsonBody(req, BODY_LIMIT_OAUTH)) as Record<string, unknown>;
+        const rawUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+        const redirectUris: string[] = [];
+        for (const raw of rawUris.slice(0, 10)) {
+          const parsed = parseRedirectUri(raw);
+          if (!parsed) {
+            sendJson(res, 400, {
+              error: 'invalid_redirect_uri',
+              error_description:
+                'redirect_uris must be https URLs, or http URLs on localhost / 127.0.0.1.',
+            });
+            return;
+          }
+          redirectUris.push(parsed.href);
+        }
+        if (redirectUris.length === 0) {
+          sendJson(res, 400, {
+            error: 'invalid_redirect_uri',
+            error_description: 'At least one redirect_uri is required.',
+          });
+          return;
+        }
+        const clientId = `isomer_client_${randomBytes(12).toString('hex')}`;
         const clientName =
           typeof body.client_name === 'string' && body.client_name.trim()
-            ? body.client_name.trim()
+            ? body.client_name.trim().slice(0, 100)
             : 'MCP Client';
-        oauthClients.set(clientId, clientName);
+        oauthClients.set(clientId, {
+          name: clientName,
+          redirect_uris: redirectUris,
+          created_at: Date.now(),
+        });
+        boundMap(oauthClients, MAX_OAUTH_CLIENTS);
+        persistOAuthClients();
         sendJson(res, 201, {
           client_id: clientId,
           client_name: clientName,
-          redirect_uris: Array.isArray(body.redirect_uris) ? body.redirect_uris : [],
+          redirect_uris: redirectUris,
           grant_types: ['authorization_code'],
           response_types: ['code'],
           token_endpoint_auth_method: 'none',
@@ -339,85 +682,93 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
       }
 
       if (method === 'GET' && pathname === '/oauth/authorize') {
-        const redirectUri = url.searchParams.get('redirect_uri') ?? '';
-        const stateParam = url.searchParams.get('state') ?? '';
-        const clientId = url.searchParams.get('client_id') ?? 'isomer_client';
-        const codeChallenge = url.searchParams.get('code_challenge') ?? '';
-        const codeChallengeMethod = (
-          url.searchParams.get('code_challenge_method') ?? 'S256'
-        ).trim();
-        let parsedRedirect: URL;
-        try {
-          parsedRedirect = new URL(redirectUri);
-          if (parsedRedirect.protocol !== 'http:' && parsedRedirect.protocol !== 'https:') {
-            throw new Error('bad protocol');
-          }
-        } catch {
-          sendJson(res, 400, { error: 'Invalid redirect_uri' });
+        const clientId = url.searchParams.get('client_id') ?? '';
+        const client = oauthClients.get(clientId);
+        const requestedRedirect = parseRedirectUri(url.searchParams.get('redirect_uri') ?? '');
+        // Never redirect to an unverified URI: these errors are shown, not sent back.
+        if (!client) {
+          sendJson(res, 400, {
+            error: 'invalid_client',
+            error_description: 'Unknown client_id. Register the client first.',
+          });
           return;
         }
-        const nonce = `isomer_req_${randomUUID().replace(/-/g, '')}`;
-        oauthPending.set(nonce, {
+        if (
+          !requestedRedirect ||
+          !client.redirect_uris.some((u) => redirectUriMatches(u, requestedRedirect))
+        ) {
+          sendJson(res, 400, {
+            error: 'invalid_request',
+            error_description: 'redirect_uri does not match a URI registered for this client.',
+          });
+          return;
+        }
+        const responseType = url.searchParams.get('response_type') ?? 'code';
+        const codeChallenge = url.searchParams.get('code_challenge') ?? '';
+        const codeChallengeMethod = (url.searchParams.get('code_challenge_method') ?? '').trim();
+        if (
+          responseType !== 'code' ||
+          !/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge) ||
+          codeChallengeMethod !== 'S256'
+        ) {
+          sendJson(res, 400, {
+            error: 'invalid_request',
+            error_description: 'response_type=code with a PKCE S256 code_challenge is required.',
+          });
+          return;
+        }
+
+        const nonce = `isomer_req_${randomBytes(24).toString('hex')}`;
+        const pending: OAuthGrant = {
           clientId,
-          redirectUri,
-          state: stateParam,
+          redirectUri: requestedRedirect.href,
+          state: (url.searchParams.get('state') ?? '').slice(0, 2000),
           codeChallenge,
-          codeChallengeMethod,
           expiresAt: Date.now() + 300_000,
-        });
-        const clientLabel = oauthClients.get(clientId) ?? clientId;
-        const html = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Authorize Isomer Connector</title>
-  <style>
-    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#09090b;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;padding:24px;}
-    .card{width:100%;max-width:420px;background:#111114;border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:28px;box-sizing:border-box;}
-    h1{margin:0 0 8px;font-size:18px;font-weight:600;}
-    p{margin:0 0 18px;font-size:13px;line-height:1.5;color:#a1a1aa;}
-    .meta{background:#09090b;border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:12px;margin-bottom:20px;font-size:12px;color:#d4d4d8;}
-    .meta div+div{margin-top:6px;}
-    .label{color:#71717a;}
-    code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#f4f4f5;}
-    .actions{display:flex;gap:10px;}
-    button{flex:1;padding:10px 14px;border-radius:10px;font-size:13px;font-weight:500;cursor:pointer;border:1px solid rgba(255,255,255,.12);}
-    .approve{background:#f4f4f5;color:#09090b;border-color:#f4f4f5;}
-    .deny{background:transparent;color:#d4d4d8;}
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>Connect Isomer MCP</h1>
-    <p>An external client is requesting access to your Isomer sandbox orchestrator.</p>
-    <div class="meta">
-      <div><span class="label">Client:</span> <code>${escapeHtml(clientLabel)}</code></div>
-      <div><span class="label">Redirect:</span> <code>${escapeHtml(parsedRedirect.host)}</code></div>
-    </div>
-    <form method="POST" action="/oauth/authorize/decision" class="actions">
-      <input type="hidden" name="nonce" value="${escapeHtml(nonce)}" />
-      <button type="submit" name="decision" value="deny" class="deny">Deny</button>
-      <button type="submit" name="decision" value="approve" class="approve">Approve</button>
-    </form>
-  </div>
-</body>
-</html>`;
-        res.writeHead(200, {
-          'content-type': 'text/html; charset=utf-8',
-          'content-length': Buffer.byteLength(html),
-        });
-        res.end(html);
+        };
+        oauthPending.set(nonce, pending);
+        boundMap(oauthPending, MAX_OAUTH_PENDING, (g) => g.expiresAt < Date.now());
+
+        if (!external) {
+          sendConsentPage(res, nonce, pending);
+          return;
+        }
+        // Reached through the tunnel: anyone on the internet can load this page,
+        // so approval is only accepted from a browser on the machine running
+        // Isomer. Hand the owner over to the local consent page.
+        const confirmUrl = `${localOrigin()}/oauth/authorize/confirm?nonce=${encodeURIComponent(nonce)}`;
+        sendHtml(
+          res,
+          200,
+          'Authorize Isomer Connector',
+          `    <h1>Approve on your computer</h1>
+    <p>To finish connecting <code>${escapeHtml(client.name)}</code>, approve the request in a browser on the computer that runs Isomer. The link below only works there.</p>
+    <div class="actions">
+      <a class="button approve" href="${escapeHtml(confirmUrl)}">Continue on this computer</a>
+    </div>`,
+        );
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/oauth/authorize/confirm') {
+        const nonce = url.searchParams.get('nonce') ?? '';
+        const pending = oauthPending.get(nonce);
+        if (!pending || pending.expiresAt < Date.now()) {
+          oauthPending.delete(nonce);
+          sendHtml(
+            res,
+            400,
+            'Authorization expired',
+            '    <h1>Request expired</h1>\n    <p>This authorization request is no longer valid. Start the connection again from your MCP client.</p>',
+          );
+          return;
+        }
+        sendConsentPage(res, nonce, pending);
         return;
       }
 
       if (method === 'POST' && pathname === '/oauth/authorize/decision') {
-        const chunks: Buffer[] = [];
-        for await (const c of req) {
-          chunks.push(typeof c === 'string' ? Buffer.from(c) : c);
-        }
-        const raw = Buffer.concat(chunks).toString('utf8').trim();
-        const params = new URLSearchParams(raw);
+        const params = new URLSearchParams(await readBody(req, BODY_LIMIT_OAUTH));
         const nonce = params.get('nonce') ?? '';
         const decision = params.get('decision') ?? '';
         const pending = oauthPending.get(nonce);
@@ -430,74 +781,65 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
         if (decision !== 'approve') {
           target.searchParams.set('error', 'access_denied');
           if (pending.state) target.searchParams.set('state', pending.state);
-          res.writeHead(302, { location: target.toString() });
+          res.writeHead(302, { location: target.toString(), 'cache-control': 'no-store' });
           res.end();
           return;
         }
-        const code = `isomer_code_${randomUUID().replace(/-/g, '')}`;
-        oauthCodes.set(code, {
-          clientId: pending.clientId,
-          redirectUri: pending.redirectUri,
-          codeChallenge: pending.codeChallenge,
-          codeChallengeMethod: pending.codeChallengeMethod,
-          expiresAt: Date.now() + 120_000,
-        });
+        const code = `isomer_code_${randomBytes(24).toString('hex')}`;
+        oauthCodes.set(code, { ...pending, expiresAt: Date.now() + 120_000 });
+        boundMap(oauthCodes, MAX_OAUTH_PENDING, (g) => g.expiresAt < Date.now());
         target.searchParams.set('code', code);
         if (pending.state) target.searchParams.set('state', pending.state);
-        res.writeHead(302, { location: target.toString() });
+        res.writeHead(302, { location: target.toString(), 'cache-control': 'no-store' });
         res.end();
         return;
       }
 
       if (method === 'POST' && pathname === '/oauth/token') {
-        const chunks: Buffer[] = [];
-        for await (const c of req) {
-          chunks.push(typeof c === 'string' ? Buffer.from(c) : c);
-        }
-        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        const raw = await readBody(req, BODY_LIMIT_OAUTH);
         const ct = String(req.headers['content-type'] ?? '');
-        let code = '';
-        let codeVerifier = '';
+        let fields: Record<string, string> = {};
         if (ct.includes('application/x-www-form-urlencoded')) {
-          const sp = new URLSearchParams(raw);
-          code = sp.get('code') ?? '';
-          codeVerifier = sp.get('code_verifier') ?? '';
+          fields = Object.fromEntries(new URLSearchParams(raw));
         } else if (raw) {
           try {
             const parsed = JSON.parse(raw) as Record<string, unknown>;
-            code = String(parsed.code ?? '');
-            codeVerifier = String(parsed.code_verifier ?? '');
+            for (const [k, v] of Object.entries(parsed)) {
+              if (typeof v === 'string') fields[k] = v;
+            }
           } catch {
-            code = '';
+            fields = {};
           }
         }
+        if (fields.grant_type !== undefined && fields.grant_type !== 'authorization_code') {
+          sendJson(res, 400, { error: 'unsupported_grant_type' });
+          return;
+        }
+        const code = fields.code ?? '';
         const entry = oauthCodes.get(code);
-        if (!entry || entry.expiresAt < Date.now()) {
+        // Codes are single-use: consume on first presentation, valid or not.
+        oauthCodes.delete(code);
+        const verifier = fields.code_verifier ?? '';
+        const valid =
+          entry !== undefined &&
+          entry.expiresAt >= Date.now() &&
+          fields.client_id === entry.clientId &&
+          (fields.redirect_uri === undefined || fields.redirect_uri === entry.redirectUri) &&
+          verifier.length >= 43 &&
+          safeEqual(createHash('sha256').update(verifier).digest('base64url'), entry.codeChallenge);
+        if (!valid) {
           sendJson(res, 400, { error: 'invalid_grant' });
           return;
         }
-        if (entry.codeChallenge) {
-          if (!codeVerifier) {
-            sendJson(res, 400, { error: 'invalid_grant' });
-            return;
-          }
-          const expected =
-            entry.codeChallengeMethod.toLowerCase() === 'plain'
-              ? codeVerifier
-              : createHash('sha256').update(codeVerifier).digest('base64url');
-          if (expected !== entry.codeChallenge) {
-            sendJson(res, 400, { error: 'invalid_grant' });
-            return;
-          }
-        }
-        oauthCodes.delete(code);
-        const accessToken = `isomer_tok_${randomUUID().replace(/-/g, '')}`;
-        oauthTokens.add(accessToken);
+        const accessToken = `isomer_tok_${randomBytes(32).toString('hex')}`;
+        oauthTokens.set(sha256Hex(accessToken), Date.now() + OAUTH_TOKEN_TTL_MS);
+        boundMap(oauthTokens, MAX_OAUTH_TOKENS, (exp) => exp <= Date.now());
         persistOAuthTokens();
+        res.setHeader('cache-control', 'no-store');
         sendJson(res, 200, {
           access_token: accessToken,
           token_type: 'Bearer',
-          expires_in: 86400 * 30,
+          expires_in: Math.floor(OAUTH_TOKEN_TTL_MS / 1000),
         });
         return;
       }
@@ -509,7 +851,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
           const token = authHeader.startsWith('Bearer ')
             ? authHeader.slice(7).trim()
             : '';
-          if (!token || !oauthTokens.has(token)) {
+          if (!isValidAccessToken(token)) {
             res.writeHead(401, {
               'content-type': 'application/json; charset=utf-8',
               'www-authenticate': `Bearer resource_metadata="${issuerBase}/.well-known/oauth-protected-resource"`,
@@ -527,7 +869,8 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
           void mcpServer.close();
         });
         await mcpServer.connect(transport);
-        const parsedBody = method === 'POST' ? await readJsonBody(req) : undefined;
+        const parsedBody =
+          method === 'POST' ? await readJsonBody(req, BODY_LIMIT_MCP) : undefined;
         await transport.handleRequest(req, res, parsedBody);
         return;
       }
@@ -768,7 +1111,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
 
       if (method === 'POST' && pathname === '/api/profiles') {
         const parsed = CreateProfileSchema.parse(await readJsonBody(req));
-        const profileId = `prof_${Math.random().toString(36).slice(2, 10)}`;
+        const profileId = `prof_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
         const profileDir =
           parsed.auth_mode === 'oauth_profile'
             ? join(dataDir, 'profiles', profileId)
@@ -799,6 +1142,10 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
         const profileId = decodeURIComponent(profileMatch[1]);
         if (method === 'PATCH') {
           const parsed = UpdateProfileSchema.parse(await readJsonBody(req));
+          if (!store.getProfile(profileId)) {
+            sendJson(res, 404, { error: 'Profile not found' });
+            return;
+          }
           if (parsed.api_key) {
             await vault.setSecret(profileId, parsed.api_key);
           }
@@ -919,7 +1266,9 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
           return;
         }
         if (sub === 'continue' && method === 'POST') {
-          const parsed = ContinueTaskSchema.parse(await readJsonBody(req));
+          const parsed = ContinueTaskSchema.parse(
+            await readJsonBody(req, BODY_LIMIT_ATTACHMENTS),
+          );
           const updated = await executor.continueTask(taskId, parsed.prompt, {
             async: parsed.async,
             attachments: parsed.attachments,
@@ -1000,8 +1349,10 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
       if (method === 'POST' && pathname === '/api/system/reset') {
         await executor.removeAllManagedSandboxes();
         oauthTokens.clear();
+        oauthClients.clear();
         rmSync(serviceDisabledFile, { force: true });
         rmSync(oauthTokensFile, { force: true });
+        rmSync(oauthClientsFile, { force: true });
         rmSync(customHttpsFile, { force: true });
         rmSync(join(dataDir, 'vault.enc'), { force: true });
         rmSync(join(dataDir, 'profiles'), { recursive: true, force: true });
@@ -1018,6 +1369,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
         rmSync(join(homedir(), '.local', 'bin', 'isomer'), { force: true });
         for (const entry of [
           'mcp-oauth-tokens.json',
+          'mcp-oauth-clients.json',
           'custom-https-url.txt',
           'vault.enc',
           'daemon.pid',
@@ -1046,7 +1398,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
         });
         sendJson(res, 200, {
           removed,
-          snapshot: await buildMonitorSnapshot(),
+          snapshot: await buildMonitorSnapshot(true),
         });
         return;
       }
@@ -1060,6 +1412,10 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
       const sbMatch = pathname.match(/^\/api\/sandboxes\/([^/]+)$/);
       if (sbMatch && method === 'DELETE') {
         const name = decodeURIComponent(sbMatch[1]);
+        if (!isSafeSandboxName(name)) {
+          sendJson(res, 400, { error: 'Not an Isomer-managed sandbox name.' });
+          return;
+        }
         await sbx.removeSandbox(name);
         executor.clearSandboxReference(name);
         sendJson(res, 200, { removed: name });
@@ -1067,21 +1423,44 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
       }
 
       // Serve built React Dashboard static assets
-      if (opts.dashboardDistDir && existsSync(opts.dashboardDistDir)) {
-        const rel = pathname === '/' ? '/index.html' : pathname;
-        const safeRel = normalize(rel).replace(/^(\.\.(\/|\\|$))+/, '');
-        let filePath = join(opts.dashboardDistDir, safeRel);
-        if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
-          filePath = join(opts.dashboardDistDir, 'index.html');
+      if (dashboardRoot && (method === 'GET' || method === 'HEAD')) {
+        let rel: string;
+        try {
+          rel = decodeURIComponent(pathname === '/' ? '/index.html' : pathname);
+        } catch {
+          rel = '/index.html';
         }
-        if (existsSync(filePath)) {
-          const content = readFileSync(filePath);
-          const mime = MIME_TYPES[extname(filePath)] ?? 'application/octet-stream';
-          res.writeHead(200, {
-            'content-type': mime,
-            'content-length': content.length,
-          });
-          res.end(content);
+        let filePath = resolve(dashboardRoot, `.${rel}`);
+        if (!filePath.startsWith(dashboardRoot + sep) || rel.includes('\0')) {
+          filePath = join(dashboardRoot, 'index.html');
+        }
+        let file = await loadStaticFile(filePath);
+        if (!file) {
+          // Single-page app fallback
+          filePath = join(dashboardRoot, 'index.html');
+          file = await loadStaticFile(filePath);
+        }
+        if (file) {
+          const isHtml = extname(filePath) === '.html';
+          const headers: Record<string, string | number> = {
+            'content-type': MIME_TYPES[extname(filePath)] ?? 'application/octet-stream',
+            etag: file.etag,
+            // Vite emits content-hashed names under /assets, safe to cache forever.
+            'cache-control':
+              !isHtml && rel.startsWith('/assets/')
+                ? 'public, max-age=31536000, immutable'
+                : 'no-cache',
+            'x-content-type-options': 'nosniff',
+          };
+          if (isHtml) headers['x-frame-options'] = 'DENY';
+          if (req.headers['if-none-match'] === file.etag) {
+            res.writeHead(304, headers);
+            res.end();
+            return;
+          }
+          headers['content-length'] = file.body.length;
+          res.writeHead(200, headers);
+          res.end(method === 'HEAD' ? undefined : file.body);
           return;
         }
       }
@@ -1089,7 +1468,17 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      sendJson(res, err instanceof ResourceLimitError ? 409 : 400, { error: msg });
+      const status =
+        err instanceof HttpError ? err.status : err instanceof ResourceLimitError ? 409 : 400;
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      if (status === 413) {
+        // The rest of the oversized body is never read; drop the connection after replying.
+        res.setHeader('connection', 'close');
+      }
+      sendJson(res, status, { error: msg });
     }
   });
 
@@ -1097,6 +1486,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
     server.once('error', reject);
     server.listen(port, host, () => resolve());
   });
+  boundPort = (server.address() as AddressInfo | null)?.port ?? port;
 
   const shouldAutoStart =
     opts.autoStartTunnel ?? (process.env.VITEST !== 'true' && process.env.NODE_ENV !== 'test');
@@ -1134,7 +1524,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
   return {
     server,
     host,
-    port,
+    port: boundPort,
     store,
     executor,
     async close() {

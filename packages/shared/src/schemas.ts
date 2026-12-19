@@ -49,7 +49,13 @@ export const DelegateTaskSchema = z.object({
   profile_id: z.string().trim().min(1, 'profile_id is required'),
   repo_path: z.string().trim().min(1, 'repo_path is required'),
   prompt: z.string().trim().min(1, 'prompt is required').max(100_000),
-  base_ref: z.string().trim().min(1).max(200).optional(),
+  base_ref: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .regex(/^[A-Za-z0-9_][A-Za-z0-9._\/@^~{}+-]*$/, 'base_ref must be a plain git ref or commit')
+    .optional(),
   create_worktree: z.boolean().optional(),
   include_uncommitted: z.boolean().optional().default(false),
   auto_cleanup: z.boolean().optional(),

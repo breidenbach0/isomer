@@ -110,4 +110,43 @@ describe('StateStore', () => {
     expect(store.getNetworkPolicy().global.mode).toBe('allow_all');
     store.close();
   });
+
+  it('batches log writes, trims old logs, counts by status and applies partial updates', () => {
+    const store = new StateStore(':memory:');
+    const task = store.createTask({
+      profile_id: 'prof_1',
+      provider: 'claude',
+      repo_path: '/tmp/repo',
+      base_ref: null,
+      prompt: 'p',
+      create_worktree: false,
+      include_uncommitted: false,
+      auto_cleanup: true,
+      timeout_sec: 600,
+    });
+
+    const events = store.appendTaskLogs(
+      task.id,
+      Array.from({ length: 10 }, (_, i) => ({ stream: 'stdout' as const, message: `line ${i}` })),
+    );
+    expect(events.map((e) => e.message)).toEqual(store.getTaskLogs(task.id).map((e) => e.message));
+    expect(store.trimTaskLogs(task.id, 4)).toBe(6);
+    expect(store.getTaskLogs(task.id).map((e) => e.message)).toEqual([
+      'line 6',
+      'line 7',
+      'line 8',
+      'line 9',
+    ]);
+
+    const updated = store.updateTask(task.id, { status: 'running', summary: 's' });
+    expect(updated).toEqual(store.getTask(task.id));
+    expect(store.updateTask(task.id, { error: null })?.summary).toBe('s');
+    expect(store.countTasksByStatus()).toEqual({ total: 1, byStatus: { running: 1 } });
+
+    expect(store.getSandboxPolicyTag('isomer-ctr-a')).toBeNull();
+    store.setSandboxPolicyTag('isomer-ctr-a', 'offline');
+    expect(store.getSandboxPolicyTag('isomer-ctr-a')).toBe('offline');
+    expect(store.getSettings().max_concurrent_vms).toBeGreaterThan(0);
+    store.close();
+  });
 });

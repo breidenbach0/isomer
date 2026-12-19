@@ -54,3 +54,13 @@ isomer mcp                # Stdio MCP bridge for local coding clients
 ## Architecture
 
 See [docs/superpowers/specs/2026-12-18-microvm-orchestrator-design.md](docs/superpowers/specs/2026-12-18-microvm-orchestrator-design.md) and [docs/superpowers/plans/2026-12-18-microvm-orchestrator.md](docs/superpowers/plans/2026-12-18-microvm-orchestrator.md).
+
+## Security model
+
+- **Local API and dashboard** answer only requests that come from this machine and address the daemon as `127.0.0.1:4317` / `localhost:4317`. Cross-site browser requests and requests relayed by a tunnel or proxy are refused.
+- **Remote MCP access** (through the HTTPS tunnel) requires an OAuth token. Clients must register their redirect URI and use PKCE (S256). The approval step only works in a browser on the machine running Isomer; tokens expire after 30 days and are stored hashed.
+- **Sandboxes** receive committed history only. The host working tree (including untracked and git-ignored files such as `.env`) is never mounted.
+- **Network rules** are fixed when a sandbox is created; changing a rule (or using an offline profile) recreates the project sandbox the next time it is idle.
+  - Container runtime: `offline`, "block LAN" and blocked IPs/CIDRs are enforced with firewall rules the sandbox cannot change (a small `isomer-netfilter` helper image is built on first use). Blocked domain *names* are best-effort (`/etc/hosts`). `allowlist` mode is not available for containers; use the MicroVM runtime for it.
+  - MicroVM runtime: rules are enforced by `sbx`.
+- **Worker CLIs** run on the host with their built-in file/shell tools disabled and a reduced environment (provider credentials, `PATH`, proxy/TLS settings). To pass extra variables through, list their names in `ISOMER_WORKER_ENV_PASSTHROUGH` (comma-separated). Host MCP servers and plugins are still inherited when "inherit host plugins" is on for a profile, and run without confirmation prompts; turn it off for repositories you do not trust.

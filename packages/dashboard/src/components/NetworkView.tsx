@@ -236,7 +236,7 @@ export function NetworkView({ projects }: Props) {
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: 'allow_all', label: 'Allow all', desc: 'Open egress except blocked hosts', icon: Globe },
-    { id: 'allowlist', label: 'Allowlist only', desc: 'Only approved domains allowed', icon: Lock },
+    { id: 'allowlist', label: 'Allowlist only', desc: 'Only approved domains allowed (MicroVM runtime only)', icon: Lock },
     { id: 'offline', label: 'Offline', desc: 'No network access at all', icon: WifiOff },
   ];
 

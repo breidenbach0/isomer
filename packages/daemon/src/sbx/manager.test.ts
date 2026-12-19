@@ -113,8 +113,6 @@ describe('SbxManager', () => {
         '2',
         '--memory',
         '2048m',
-        '-v',
-        '/Users/me/my-repo:/host-repo:ro',
         '-w',
         '/workspace',
         'node:22-bookworm',
@@ -122,6 +120,12 @@ describe('SbxManager', () => {
         'infinity',
       ],
     });
+
+    // The host working tree is never mounted; committed history is copied in as a bundle.
+    expect(calls.some((c) => c.args.some((a) => a.includes('/host-repo')))).toBe(false);
+    const bundleCall = calls.find((c) => c.cmd === 'git' && c.args[2] === 'bundle');
+    expect(bundleCall?.args.slice(0, 4)).toEqual(['-C', '/Users/me/my-repo', 'bundle', 'create']);
+    expect(calls.some((c) => c.cmd === 'docker' && c.args[0] === 'cp')).toBe(true);
 
     await mgr.execInSandbox('isomer-ctr-my-repo-12345678', 'echo hi');
     expect(calls.some((c) => c.cmd === 'docker' && c.args[0] === 'exec' && c.args.at(-1) === 'echo hi')).toBe(true);
@@ -131,6 +135,67 @@ describe('SbxManager', () => {
       cmd: 'docker',
       args: ['rm', '-f', 'isomer-ctr-my-repo-12345678'],
     });
+  });
+
+  it('enforces container network rules and refuses rules it cannot enforce', async () => {
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const mgr = new SbxManager(async (cmd, args): Promise<CommandResult> => {
+      calls.push({ cmd, args });
+      if (cmd === 'docker' && args.at(-1) === '/etc/resolv.conf') {
+        return { exitCode: 0, stdout: 'nameserver 192.168.5.2\n', stderr: '' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+    const rule = {
+      mode: 'allow_all' as const,
+      allowed_domains: [],
+      blocked_domains: ['169.254.169.254', 'evil.example'],
+      block_lan: true,
+    };
+
+    await mgr.createCloneSandbox('isomer-ctr-net-12345678', '/Users/me/my-repo', {
+      networkRule: rule,
+    });
+    const fw = calls.find(
+      (c) => c.cmd === 'docker' && c.args[0] === 'run' && c.args.includes('container:isomer-ctr-net-12345678'),
+    );
+    expect(fw).toBeDefined();
+    const script = fw!.args.at(-1)!;
+    expect(script).toContain('iptables -A OUTPUT -d 192.168.5.2 -p udp --dport 53 -j ACCEPT');
+    expect(script).toContain('iptables -A OUTPUT -d 10.0.0.0/8 -j REJECT');
+    expect(script).toContain('iptables -A OUTPUT -d 169.254.169.254 -j REJECT');
+    expect(script).not.toContain('evil.example');
+    // The sandbox container itself is never granted NET_ADMIN.
+    const sandboxRun = calls.find(
+      (c) => c.cmd === 'docker' && c.args[0] === 'run' && c.args.includes('--name'),
+    );
+    expect(sandboxRun!.args).not.toContain('NET_ADMIN');
+
+    await expect(
+      mgr.createCloneSandbox('isomer-ctr-net-12345678', '/Users/me/my-repo', {
+        networkRule: { ...rule, mode: 'allowlist' },
+      }),
+    ).rejects.toThrow(/Allowlist network mode cannot be enforced/);
+
+    // A failing firewall step removes the container instead of leaving it open.
+    const failing = new SbxManager(async (cmd, args): Promise<CommandResult> => {
+      calls.push({ cmd, args });
+      if (cmd === 'docker' && args[0] === 'run' && args.includes('--rm')) {
+        return { exitCode: 1, stdout: '', stderr: 'iptables: Permission denied' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+    await expect(
+      failing.createCloneSandbox('isomer-ctr-net-12345678', '/Users/me/my-repo', { networkRule: rule }),
+    ).rejects.toThrow(/Failed to apply network rules/);
+    expect(calls.at(-1)?.args).toEqual(['rm', '-f', 'isomer-ctr-net-12345678']);
+  });
+
+  it('rejects git refs that would be parsed as options', async () => {
+    const mgr = new SbxManager(async () => ({ exitCode: 0, stdout: '', stderr: '' }));
+    await expect(mgr.getBranchDiff('/repo', '--output=/tmp/x', 'agent/t')).rejects.toThrow(
+      /Invalid git base_ref/,
+    );
   });
 
   it('creates an isolated --clone shell MicroVM with resource flags and detects workspace root', async () => {
