@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  buildWorkerEnv,
   buildWorkerPrompt,
   type AdapterContext,
   type CliAdapter,
@@ -63,7 +64,7 @@ export class ClaudeAdapter implements CliAdapter {
     args.push(framedPrompt);
 
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...buildWorkerEnv('claude'),
       VM_SWARM_WORKER: '1',
       VM_SWARM_TASK_ID: ctx.taskId,
     };

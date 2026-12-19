@@ -24,12 +24,15 @@ import {
 } from '../adapters/index.js';
 import type { StateStore } from '../db/store.js';
 import {
+  assertSafeGitRef,
   isContainerSandboxName,
   isManagedSandboxName,
+  networkPolicyTag,
   projectSandboxName,
   resolveEffectiveNetworkRule,
   SbxManager,
   taskWorktreePathInVm,
+  type SandboxInfo,
 } from '../sbx/manager.js';
 import type { SecretVault } from '../vault/secrets.js';
 import { TaskScheduler } from './queue.js';
@@ -110,6 +113,10 @@ export class TaskExecutor extends EventEmitter {
   private lastReapAt: string | null = null;
   private totalReaped = 0;
   private readonly orphanFirstSeen = new Map<string, number>();
+  private monitorCache: {
+    at: number;
+    data: Promise<[SandboxInfo[], Map<string, { cpuPct: string; memUsage: string }>]>;
+  } | null = null;
 
   constructor(opts: TaskExecutorOptions) {
     super();
@@ -268,11 +275,22 @@ export class TaskExecutor extends EventEmitter {
     return removed;
   }
 
-  async getMonitorSandboxes(): Promise<MonitorSandboxEntry[]> {
-    const [live, stats] = await Promise.all([
-      this.sbx.listSandboxes().catch(() => []),
-      this.sbx.getContainerStats().catch(() => new Map<string, { cpuPct: string; memUsage: string }>()),
-    ]);
+  async getMonitorSandboxes(opts?: { fresh?: boolean }): Promise<MonitorSandboxEntry[]> {
+    // `sbx ls`, `docker ps` and `docker stats` are slow; share one result between
+    // dashboard polls that arrive within a few seconds of each other.
+    const cacheNow = Date.now();
+    if (opts?.fresh || !this.monitorCache || cacheNow - this.monitorCache.at > 3_000) {
+      this.monitorCache = {
+        at: cacheNow,
+        data: Promise.all([
+          this.sbx.listSandboxes().catch(() => [] as SandboxInfo[]),
+          this.sbx
+            .getContainerStats()
+            .catch(() => new Map<string, { cpuPct: string; memUsage: string }>()),
+        ]),
+      };
+    }
+    const [live, stats] = await this.monitorCache.data;
     const ttlSec = this.store.getSettings().vm_idle_ttl_sec;
     const now = Date.now();
     const activeStatuses = new Set(['queued', 'provisioning', 'running', 'fetching']);
@@ -353,31 +371,47 @@ export class TaskExecutor extends EventEmitter {
 
   private async ensureProjectSandbox(
     repoPath: string,
+    taskId: string,
     opts: { runtime: SandboxRuntime; offline: boolean; cpus: number; memoryMb: number },
   ): Promise<{ sandboxName: string; repoRootInVm: string; reused: boolean }> {
     const sandboxName = projectSandboxName(repoPath, opts.runtime);
     const existingBoot = this.projectBootLocks.get(sandboxName);
     if (existingBoot) {
-      const res = await existingBoot;
-      return { ...res, reused: true };
+      // Wait for the in-flight boot, then re-check: that sandbox may have been
+      // created under a different network policy than this task requires.
+      await existingBoot.catch(() => {});
+      return this.ensureProjectSandbox(repoPath, taskId, opts);
     }
 
     const bootPromise = (async () => {
-      const liveRoot = await this.sbx.probeSandboxRoot(sandboxName);
-      if (liveRoot) {
-        return { sandboxName, repoRootInVm: liveRoot, reused: true };
-      }
       const networkRule = resolveEffectiveNetworkRule(
         this.store.getNetworkPolicy(),
         sandboxName,
         repoPath,
       );
+      const wantTag = networkPolicyTag(networkRule, opts.offline);
+      const liveRoot = await this.sbx.probeSandboxRoot(sandboxName);
+      if (liveRoot) {
+        // Network rules are fixed when a sandbox is created. Never reuse a warm
+        // sandbox whose rules differ from what this task is entitled to
+        // (e.g. an offline profile joining a sandbox that has network access).
+        if (this.store.getSandboxPolicyTag(sandboxName) === wantTag) {
+          return { sandboxName, repoRootInVm: liveRoot, reused: true };
+        }
+        if (this.hasOtherActiveTasksOnSandbox(sandboxName, taskId)) {
+          throw new Error(
+            `Sandbox "${sandboxName}" is in use by another task under a different network policy. Wait for it to finish (or cancel it) and retry.`,
+          );
+        }
+        await this.sbx.removeSandbox(sandboxName).catch(() => {});
+      }
       const created = await this.sbx.createCloneSandbox(sandboxName, repoPath, {
         offline: opts.offline,
         cpus: opts.cpus,
         memoryMb: opts.memoryMb,
         networkRule,
       });
+      this.store.setSandboxPolicyTag(sandboxName, wantTag);
       return { sandboxName, repoRootInVm: created.workspaceRoot, reused: false };
     })();
 
@@ -392,6 +426,15 @@ export class TaskExecutor extends EventEmitter {
   private log(taskId: string, stream: TaskLogEvent['stream'], message: string): void {
     const ev = this.store.appendTaskLog(taskId, stream, message);
     this.emit('log', ev);
+  }
+
+  private logMany(
+    taskId: string,
+    entries: Array<{ stream: TaskLogEvent['stream']; message: string }>,
+  ): void {
+    for (const ev of this.store.appendTaskLogs(taskId, entries)) {
+      this.emit('log', ev);
+    }
   }
 
   private emitTaskUpdate(task: TaskRecord | null): void {
@@ -437,6 +480,7 @@ export class TaskExecutor extends EventEmitter {
     if (!profile) {
       throw new Error(`Unknown profile_id: ${input.profile_id}`);
     }
+    if (input.base_ref) assertSafeGitRef(input.base_ref, 'base_ref');
 
     const binaryPath = await this.resolveBinary(profile.provider);
     if (!binaryPath) {
@@ -607,7 +651,7 @@ export class TaskExecutor extends EventEmitter {
         }),
       );
 
-      const ensured = await this.ensureProjectSandbox(task.repo_path, {
+      const ensured = await this.ensureProjectSandbox(task.repo_path, taskId, {
         runtime,
         offline: profile.offline,
         cpus: settings.vm_cpus,
@@ -714,24 +758,49 @@ export class TaskExecutor extends EventEmitter {
       let rawStdoutTail = '';
       let rawStderr = '';
 
-      const onData = (streamName: 'stdout' | 'stderr', chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        if (streamName === 'stderr') {
-          rawStderr += text;
-          for (const line of text.split(/\r?\n/)) {
-            if (line.trim()) this.log(taskId, 'stderr', line);
-          }
-          return;
-        }
-        rawStdoutTail = (rawStdoutTail + text).slice(-16_000);
-        for (const line of text.split(/\r?\n/)) {
+      // Output arrives in arbitrary chunks: keep the unfinished last line until
+      // the rest of it arrives, and write each chunk's lines in one transaction.
+      const MAX_PARTIAL_LINE = 1_000_000;
+      const partial = { stdout: '', stderr: '' };
+      const handleLines = (streamName: 'stdout' | 'stderr', lines: string[]) => {
+        const entries: Array<{ stream: TaskLogEvent['stream']; message: string }> = [];
+        for (const line of lines) {
           if (!line.trim()) continue;
+          if (streamName === 'stderr') {
+            entries.push({ stream: 'stderr', message: line });
+            continue;
+          }
           const parsed = adapter.parseLine(line);
           if (parsed) {
-            this.log(taskId, parsed.stream, parsed.text);
+            entries.push({ stream: parsed.stream, message: parsed.text });
             if (parsed.finalAssistantText) {
               lastAssistantText = parsed.finalAssistantText;
             }
+          }
+        }
+        this.logMany(taskId, entries);
+      };
+      const onData = (streamName: 'stdout' | 'stderr', chunk: Buffer) => {
+        const text = chunk.toString('utf8');
+        if (streamName === 'stderr') {
+          rawStderr = (rawStderr + text).slice(-16_000);
+        } else {
+          rawStdoutTail = (rawStdoutTail + text).slice(-16_000);
+        }
+        const lines = (partial[streamName] + text).split(/\r?\n/);
+        partial[streamName] = lines.pop() ?? '';
+        if (partial[streamName].length > MAX_PARTIAL_LINE) {
+          lines.push(partial[streamName]);
+          partial[streamName] = '';
+        }
+        handleLines(streamName, lines);
+      };
+      const flushPartialLines = () => {
+        for (const streamName of ['stdout', 'stderr'] as const) {
+          if (partial[streamName]) {
+            const rest = partial[streamName];
+            partial[streamName] = '';
+            handleLines(streamName, [rest]);
           }
         }
       };
@@ -749,6 +818,7 @@ export class TaskExecutor extends EventEmitter {
 
       const { exitCode } = await proc.exitPromise;
       clearTimeout(timer);
+      flushPartialLines();
       this.activeProcesses.delete(taskId);
 
       if (this.cancelledTasks.has(taskId)) {
@@ -830,6 +900,11 @@ export class TaskExecutor extends EventEmitter {
     } finally {
       this.activeProcesses.delete(taskId);
       rmSync(lockdownDir, { recursive: true, force: true });
+      try {
+        this.store.trimTaskLogs(taskId, 5_000);
+      } catch {
+        // log retention is best-effort
+      }
     }
   }
 

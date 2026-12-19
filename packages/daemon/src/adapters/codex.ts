@@ -1,5 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import {
+  buildWorkerEnv,
   buildWorkerPrompt,
   type AdapterContext,
   type CliAdapter,
@@ -32,6 +33,13 @@ export class CodexAdapter implements CliAdapter {
       '--json',
       '--sandbox',
       'read-only',
+      // The read-only sandbox still lets host shell commands read any file the
+      // user can (~/.ssh, other repos). Workers must only act through vm_bridge,
+      // so remove Codex's own host shell tools entirely.
+      '--disable',
+      'shell_tool',
+      '--disable',
+      'unified_exec',
       '--skip-git-repo-check',
       '--ephemeral',
       '--cd',
@@ -61,7 +69,7 @@ export class CodexAdapter implements CliAdapter {
     args.push(framedPrompt);
 
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...buildWorkerEnv('codex'),
       VM_SWARM_WORKER: '1',
       VM_SWARM_TASK_ID: ctx.taskId,
     };

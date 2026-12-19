@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import {
   DEFAULT_DAEMON_SETTINGS,
   DEFAULT_NETWORK_POLICY,
@@ -46,6 +46,17 @@ export interface UpdateTaskPatch {
 
 export class StateStore {
   private readonly db: DatabaseSync;
+  private readonly statements = new Map<string, StatementSync>();
+
+  /** Prepared statements are compiled once and reused for the life of the store. */
+  private stmt(sql: string): StatementSync {
+    let prepared = this.statements.get(sql);
+    if (!prepared) {
+      prepared = this.db.prepare(sql);
+      this.statements.set(sql, prepared);
+    }
+    return prepared;
+  }
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -109,6 +120,9 @@ export class StateStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_task_logs_task_id ON task_logs(task_id, id);
+      CREATE INDEX IF NOT EXISTS idx_tasks_sandbox_name ON tasks(sandbox_name)
+        WHERE sandbox_name IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at);
 
       CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
@@ -163,15 +177,13 @@ export class StateStore {
   }
 
   listProfiles(): Profile[] {
-    const rows = this.db
-      .prepare('SELECT * FROM profiles ORDER BY created_at ASC')
+    const rows = this.stmt('SELECT * FROM profiles ORDER BY created_at ASC')
       .all() as Record<string, unknown>[];
     return rows.map((r) => this.rowToProfile(r));
   }
 
   getProfile(id: string): Profile | null {
-    const row = this.db
-      .prepare('SELECT * FROM profiles WHERE id = ?')
+    const row = this.stmt('SELECT * FROM profiles WHERE id = ?')
       .get(id) as Record<string, unknown> | undefined;
     return row ? this.rowToProfile(row) : null;
   }
@@ -185,8 +197,7 @@ export class StateStore {
   ): Profile {
     const id = input.id ?? `prof_${randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO profiles (
           id, name, provider, auth_mode, model, routing_hint,
           inherit_host_plugins, max_concurrency, offline,
@@ -216,8 +227,7 @@ export class StateStore {
     if (!existing) return null;
 
     const now = new Date().toISOString();
-    this.db
-      .prepare(
+    this.stmt(
         `UPDATE profiles SET
           name = ?,
           model = ?,
@@ -244,15 +254,14 @@ export class StateStore {
   }
 
   deleteProfile(id: string): boolean {
-    const res = this.db.prepare('DELETE FROM profiles WHERE id = ?').run(id);
+    const res = this.stmt('DELETE FROM profiles WHERE id = ?').run(id);
     return Number(res.changes) > 0;
   }
 
   createTask(params: CreateTaskParams): TaskRecord {
     const id = params.id ?? `task_${randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO tasks (
           id, profile_id, provider, repo_path, base_ref, prompt, status,
           create_worktree, include_uncommitted, auto_cleanup, timeout_sec,
@@ -277,22 +286,19 @@ export class StateStore {
   }
 
   getTask(id: string): TaskRecord | null {
-    const row = this.db
-      .prepare('SELECT * FROM tasks WHERE id = ?')
+    const row = this.stmt('SELECT * FROM tasks WHERE id = ?')
       .get(id) as Record<string, unknown> | undefined;
     return row ? this.rowToTask(row) : null;
   }
 
   listTasks(limit = 100): TaskRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?')
+    const rows = this.stmt('SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?')
       .all(limit) as Record<string, unknown>[];
     return rows.map((r) => this.rowToTask(r));
   }
 
   listActiveSandboxTasks(): TaskRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM tasks WHERE sandbox_name IS NOT NULL ORDER BY created_at DESC')
+    const rows = this.stmt('SELECT * FROM tasks WHERE sandbox_name IS NOT NULL ORDER BY created_at DESC')
       .all() as Record<string, unknown>[];
     return rows.map((r) => this.rowToTask(r));
   }
@@ -301,37 +307,131 @@ export class StateStore {
     const existing = this.getTask(id);
     if (!existing) return null;
 
-    this.db
-      .prepare(
-        `UPDATE tasks SET
-          status = ?,
-          sandbox_name = ?,
-          branch_name = ?,
-          worktree_path = ?,
-          warnings_json = ?,
-          summary = ?,
-          commits_json = ?,
-          diff_stat = ?,
-          error = ?,
-          started_at = ?,
-          finished_at = ?
-        WHERE id = ?`,
-      )
-      .run(
-        patch.status ?? existing.status,
-        patch.sandbox_name !== undefined ? patch.sandbox_name : existing.sandbox_name,
-        patch.branch_name !== undefined ? patch.branch_name : existing.branch_name,
-        patch.worktree_path !== undefined ? patch.worktree_path : existing.worktree_path,
-        JSON.stringify(patch.warnings ?? existing.warnings),
-        patch.summary !== undefined ? patch.summary : existing.summary,
-        JSON.stringify(patch.commits ?? existing.commits),
-        patch.diff_stat !== undefined ? patch.diff_stat : existing.diff_stat,
-        patch.error !== undefined ? patch.error : existing.error,
-        patch.started_at !== undefined ? patch.started_at : existing.started_at,
-        patch.finished_at !== undefined ? patch.finished_at : existing.finished_at,
-        id,
-      );
-    return this.getTask(id);
+    // Only write the columns that actually changed, and build the result in
+    // memory instead of re-reading the row.
+    const sets: string[] = [];
+    const values: Array<string | null> = [];
+    const merged: TaskRecord = { ...existing };
+    const set = (column: string, value: string | null) => {
+      sets.push(`${column} = ?`);
+      values.push(value);
+    };
+
+    if (patch.status !== undefined) {
+      set('status', patch.status);
+      merged.status = patch.status;
+    }
+    if (patch.sandbox_name !== undefined) {
+      set('sandbox_name', patch.sandbox_name);
+      merged.sandbox_name = patch.sandbox_name;
+    }
+    if (patch.branch_name !== undefined) {
+      set('branch_name', patch.branch_name);
+      merged.branch_name = patch.branch_name;
+    }
+    if (patch.worktree_path !== undefined) {
+      set('worktree_path', patch.worktree_path);
+      merged.worktree_path = patch.worktree_path;
+    }
+    if (patch.warnings !== undefined) {
+      set('warnings_json', JSON.stringify(patch.warnings));
+      merged.warnings = patch.warnings;
+    }
+    if (patch.summary !== undefined) {
+      set('summary', patch.summary);
+      merged.summary = patch.summary;
+    }
+    if (patch.commits !== undefined) {
+      set('commits_json', JSON.stringify(patch.commits));
+      merged.commits = patch.commits;
+    }
+    if (patch.diff_stat !== undefined) {
+      set('diff_stat', patch.diff_stat);
+      merged.diff_stat = patch.diff_stat;
+    }
+    if (patch.error !== undefined) {
+      set('error', patch.error);
+      merged.error = patch.error;
+    }
+    if (patch.started_at !== undefined) {
+      set('started_at', patch.started_at);
+      merged.started_at = patch.started_at;
+    }
+    if (patch.finished_at !== undefined) {
+      set('finished_at', patch.finished_at);
+      merged.finished_at = patch.finished_at;
+    }
+
+    if (sets.length > 0) {
+      this.stmt(`UPDATE tasks SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
+    }
+    return merged;
+  }
+
+  countTasksByStatus(): { total: number; byStatus: Record<string, number> } {
+    const rows = this.stmt('SELECT status, COUNT(*) AS n FROM tasks GROUP BY status').all() as Array<{
+      status: string;
+      n: number;
+    }>;
+    const byStatus: Record<string, number> = {};
+    let total = 0;
+    for (const row of rows) {
+      byStatus[row.status] = Number(row.n);
+      total += Number(row.n);
+    }
+    return { total, byStatus };
+  }
+
+  /** Inserts several log lines for one task in a single transaction. */
+  appendTaskLogs(
+    taskId: string,
+    entries: Array<{ stream: TaskLogEvent['stream']; message: string }>,
+  ): TaskLogEvent[] {
+    if (entries.length === 0) return [];
+    if (entries.length === 1) {
+      return [this.appendTaskLog(taskId, entries[0].stream, entries[0].message)];
+    }
+    const out: TaskLogEvent[] = [];
+    this.db.exec('BEGIN');
+    try {
+      for (const entry of entries) {
+        out.push(this.appendTaskLog(taskId, entry.stream, entry.message));
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return out;
+  }
+
+  /** Keeps only the newest `keep` log lines of a task. Returns rows deleted. */
+  trimTaskLogs(taskId: string, keep: number): number {
+    const res = this.stmt(
+      `DELETE FROM task_logs WHERE task_id = ? AND id <= (
+         SELECT id FROM task_logs WHERE task_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?
+       )`,
+    ).run(taskId, taskId, keep);
+    return Number(res.changes);
+  }
+
+  getSandboxPolicyTag(sandboxName: string): string | null {
+    const row = this.stmt('SELECT value_json FROM settings WHERE key = ?').get(
+      `sandbox_policy:${sandboxName}`,
+    ) as { value_json: string } | undefined;
+    return row ? String(JSON.parse(row.value_json)) : null;
+  }
+
+  setSandboxPolicyTag(sandboxName: string, tag: string | null): void {
+    const key = `sandbox_policy:${sandboxName}`;
+    if (tag === null) {
+      this.stmt('DELETE FROM settings WHERE key = ?').run(key);
+      return;
+    }
+    this.stmt(
+      `INSERT INTO settings (key, value_json) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
+    ).run(key, JSON.stringify(tag));
   }
 
   appendTaskLog(
@@ -340,8 +440,7 @@ export class StateStore {
     message: string,
   ): TaskLogEvent {
     const timestamp = new Date().toISOString();
-    const res = this.db
-      .prepare(
+    const res = this.stmt(
         'INSERT INTO task_logs (task_id, timestamp, stream, message) VALUES (?, ?, ?, ?)',
       )
       .run(taskId, timestamp, stream, message);
@@ -355,8 +454,7 @@ export class StateStore {
   }
 
   getTaskLogs(taskId: string, limit = 500): TaskLogEvent[] {
-    const rows = this.db
-      .prepare(
+    const rows = this.stmt(
         'SELECT id, task_id, timestamp, stream, message FROM task_logs WHERE task_id = ? ORDER BY id DESC LIMIT ?',
       )
       .all(taskId, limit) as Record<string, unknown>[];
@@ -372,8 +470,7 @@ export class StateStore {
   }
 
   getSettings(): DaemonSettings {
-    const row = this.db
-      .prepare("SELECT value_json FROM settings WHERE key = 'daemon'")
+    const row = this.stmt("SELECT value_json FROM settings WHERE key = 'daemon'")
       .get() as { value_json: string } | undefined;
     if (!row) {
       return { ...DEFAULT_DAEMON_SETTINGS };
@@ -386,8 +483,7 @@ export class StateStore {
 
   updateSettings(patch: Partial<DaemonSettings>): DaemonSettings {
     const merged = { ...this.getSettings(), ...patch };
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO settings (key, value_json) VALUES ('daemon', ?)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
       )
@@ -396,8 +492,7 @@ export class StateStore {
   }
 
   getNetworkPolicy(): NetworkPolicy {
-    const row = this.db
-      .prepare("SELECT value_json FROM settings WHERE key = 'network_policy'")
+    const row = this.stmt("SELECT value_json FROM settings WHERE key = 'network_policy'")
       .get() as { value_json: string } | undefined;
     if (!row) {
       return {
@@ -426,8 +521,7 @@ export class StateStore {
   }
 
   updateNetworkPolicy(policy: NetworkPolicy): NetworkPolicy {
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO settings (key, value_json) VALUES ('network_policy', ?)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
       )
@@ -442,6 +536,7 @@ export class StateStore {
   }
 
   close(): void {
+    this.statements.clear();
     this.db.close();
   }
 }

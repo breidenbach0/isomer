@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  buildWorkerEnv,
   buildWorkerPrompt,
   type AdapterContext,
   type CliAdapter,
@@ -87,7 +88,7 @@ export class GeminiAdapter implements CliAdapter {
     }
 
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...buildWorkerEnv('gemini'),
       VM_SWARM_WORKER: '1',
       VM_SWARM_TASK_ID: ctx.taskId,
     };

@@ -31,7 +31,17 @@ function isVitest(): boolean {
   return process.env.VITEST === 'true' || process.env.NODE_ENV === 'test';
 }
 
+let statusCache: { at: number; value: BackgroundServiceStatus } | null = null;
+
+/** launchctl/systemctl are spawned synchronously, so reuse a recent answer. */
 export function getBackgroundServiceStatus(): BackgroundServiceStatus {
+  if (statusCache && Date.now() - statusCache.at < 5_000) return statusCache.value;
+  const value = readBackgroundServiceStatus();
+  statusCache = { at: Date.now(), value };
+  return value;
+}
+
+function readBackgroundServiceStatus(): BackgroundServiceStatus {
   const os = platform();
   const path = serviceFilePath();
   if (!path) {
@@ -160,6 +170,7 @@ WantedBy=default.target
     spawnSync('systemctl', ['--user', 'enable', '--now', SYSTEMD_UNIT], { stdio: 'ignore' });
   }
 
+  statusCache = null;
   return getBackgroundServiceStatus();
 }
 
@@ -183,5 +194,6 @@ export function uninstallBackgroundService(): BackgroundServiceStatus {
     rmSync(path, { force: true });
   }
 
+  statusCache = null;
   return getBackgroundServiceStatus();
 }

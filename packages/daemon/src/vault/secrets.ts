@@ -4,7 +4,7 @@ import {
   randomBytes,
   scryptSync,
 } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -20,17 +20,54 @@ export interface SecretVault {
 
 export type SecurityRunner = (
   args: string[],
+  stdin?: string,
 ) => Promise<{ stdout: string; stderr: string }>;
+
+const defaultSecurityRunner: SecurityRunner = (args, stdin) => {
+  if (stdin === undefined) {
+    return execFileAsync('/usr/bin/security', args, { encoding: 'utf8' });
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn('/usr/bin/security', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c: Buffer) => (stdout += c.toString('utf8')));
+    child.stderr.on('data', (c: Buffer) => (stderr += c.toString('utf8')));
+    child.on('error', reject);
+    child.on('close', (code) =>
+      code === 0
+        ? resolve({ stdout, stderr })
+        : reject(new Error(`security exited with code ${code}: ${stderr.trim()}`)),
+    );
+    child.stdin.end(stdin);
+  });
+};
+
+// Values that need no quoting in `security -i` command lines.
+const PLAIN_TOKEN_RE = /^[A-Za-z0-9._~+/=:@%-]+$/;
 
 const KEYCHAIN_SERVICE = 'vm-swarm-api-keys';
 
 export class MacOsKeychainVault implements SecretVault {
   constructor(
-    private readonly runner: SecurityRunner = (args) =>
-      execFileAsync('/usr/bin/security', args, { encoding: 'utf8' }),
+    private readonly runner: SecurityRunner = defaultSecurityRunner,
   ) {}
 
   async setSecret(accountKey: string, secretValue: string): Promise<void> {
+    // Command-line arguments are visible to every local user via `ps`. Feed the
+    // command to `security -i` on stdin so the secret never appears in argv,
+    // then read it back to confirm it was stored.
+    if (PLAIN_TOKEN_RE.test(secretValue) && PLAIN_TOKEN_RE.test(accountKey)) {
+      try {
+        await this.runner(
+          ['-i'],
+          `add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${accountKey} -w ${secretValue}\n`,
+        );
+        if ((await this.getSecret(accountKey)) === secretValue) return;
+      } catch {
+        // fall through to the argv form
+      }
+    }
     await this.runner([
       'add-generic-password',
       '-U',
@@ -92,7 +129,11 @@ export class EncryptedFileVault implements SecretVault {
     this.keyPath = join(dirname(vaultFilePath), '.vault.key');
   }
 
+  private cachedKey: Buffer | null = null;
+
   private getKey(): Buffer {
+    // scrypt is deliberately slow and synchronous; derive the key once.
+    if (this.cachedKey && existsSync(this.keyPath)) return this.cachedKey;
     mkdirSync(dirname(this.vaultFilePath), { recursive: true });
     if (!existsSync(this.keyPath)) {
       const raw = randomBytes(32);
@@ -100,7 +141,8 @@ export class EncryptedFileVault implements SecretVault {
       chmodSync(this.keyPath, 0o600);
     }
     const seed = readFileSync(this.keyPath, 'utf8').trim();
-    return scryptSync(seed, 'vm-swarm-vault-salt-v1', 32);
+    this.cachedKey = scryptSync(seed, 'vm-swarm-vault-salt-v1', 32);
+    return this.cachedKey;
   }
 
   private readMap(): Record<string, string> {

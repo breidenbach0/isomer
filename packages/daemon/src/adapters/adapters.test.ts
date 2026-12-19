@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { Profile } from '@vm-swarm/shared';
 import { getAdapter } from './index.js';
+import { buildWorkerEnv } from './types.js';
 
 function makeProfile(overrides: Partial<Profile>): Profile {
   return {
@@ -180,6 +181,49 @@ describe('CLI adapters lockdown and multi-account wiring', () => {
       else process.env.GEMINI_API_KEY = prevKey;
       if (prevNoBrowser === undefined) delete process.env.NO_BROWSER;
       else process.env.NO_BROWSER = prevNoBrowser;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('passes workers only the environment they need, not unrelated host secrets', () => {
+    const source = {
+      PATH: '/usr/bin',
+      HOME: '/home/dev',
+      ANTHROPIC_API_KEY: 'sk-ant',
+      OPENAI_API_KEY: 'sk-openai',
+      DATABASE_URL: 'postgres://prod',
+      GITHUB_TOKEN: 'ghp_x',
+      MY_EXTRA: 'ok',
+      ISOMER_WORKER_ENV_PASSTHROUGH: 'MY_EXTRA',
+    };
+    const claudeEnv = buildWorkerEnv('claude', source);
+    expect(claudeEnv.PATH).toBe('/usr/bin');
+    expect(claudeEnv.ANTHROPIC_API_KEY).toBe('sk-ant');
+    expect(claudeEnv.MY_EXTRA).toBe('ok');
+    expect(claudeEnv.OPENAI_API_KEY).toBeUndefined();
+    expect(claudeEnv.DATABASE_URL).toBeUndefined();
+    expect(claudeEnv.GITHUB_TOKEN).toBeUndefined();
+    expect(buildWorkerEnv('codex', source).OPENAI_API_KEY).toBe('sk-openai');
+  });
+
+  it('removes the Codex host shell tools so workers can only act through vm_bridge', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vm-swarm-codex-shell-'));
+    try {
+      const inv = getAdapter('codex').buildInvocation({
+        profile: makeProfile({ provider: 'codex' }),
+        taskId: 'task_1',
+        prompt: 'x',
+        sandboxName: 'vm-swarm-1',
+        workspaceRoot: '/workspace/repo',
+        lockdownDir: dir,
+        nodeBin: '/usr/bin/node',
+        bridgeEntryScript: '/opt/cli.js',
+        apiKey: null,
+        binaryPath: '/usr/local/bin/codex',
+      });
+      const disabled = inv.args.filter((_, i) => inv.args[i - 1] === '--disable');
+      expect(disabled).toEqual(expect.arrayContaining(['shell_tool', 'unified_exec']));
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

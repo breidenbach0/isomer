@@ -514,4 +514,118 @@ describe('TaskExecutor', () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it('never reuses a warm sandbox under a different network policy and reassembles split output lines', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'vm-swarm-policy-'));
+    const store = new StateStore(':memory:');
+    const vault = new EncryptedFileVault(join(dataDir, 'vault.enc'));
+    let alive = false;
+    const sandboxRuns: string[][] = [];
+    let removals = 0;
+
+    const sbx = new SbxManager(async (cmd, args) => {
+      if (cmd === 'git' && args.includes('--is-inside-work-tree')) {
+        return { exitCode: 0, stdout: 'true\n', stderr: '' };
+      }
+      if (cmd === 'git' && args.includes('HEAD') && args[2] === 'rev-parse') {
+        return { exitCode: 0, stdout: 'deadbeef\n', stderr: '' };
+      }
+      if (cmd === 'docker' && args[0] === 'run' && args.includes('--name')) {
+        alive = true;
+        sandboxRuns.push(args);
+      }
+      if (cmd === 'docker' && args[0] === 'rm') {
+        if (alive) removals += 1;
+        alive = false;
+      }
+      if (cmd === 'docker' && args[0] === 'exec' && args.at(-1)?.includes('rev-parse --show-toplevel')) {
+        return alive
+          ? { exitCode: 0, stdout: '/workspace\n', stderr: '' }
+          : { exitCode: 1, stdout: '', stderr: 'no such container' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+
+    try {
+      store.updateSettings({ sandbox_runtime: 'container' });
+      const online = store.createProfile({
+        name: 'Online',
+        provider: 'claude',
+        auth_mode: 'host_default',
+        auth_status: 'connected',
+      });
+      const offline = store.createProfile({
+        name: 'Offline',
+        provider: 'claude',
+        auth_mode: 'host_default',
+        auth_status: 'connected',
+        offline: true,
+      });
+
+      const executor = new TaskExecutor({
+        store,
+        vault,
+        sbx,
+        dataDir,
+        bridgeEntryScript: '/opt/vm-swarm/cli.js',
+        resolveBinary: async () => '/usr/local/bin/claude',
+        spawnWorker: () => {
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          const exitPromise = new Promise<{ exitCode: number }>((resolve) => {
+            setTimeout(() => stdout.write('{"type":"result","res'), 1);
+            setTimeout(() => stdout.write('ult":"all done"}'), 3);
+            setTimeout(() => resolve({ exitCode: 0 }), 8);
+          });
+          return { stdout, stderr, kill: () => {}, exitPromise };
+        },
+      });
+
+      const first = await executor.delegateTask({
+        profile_id: online.id,
+        repo_path: '/Users/dev/policy-repo',
+        prompt: 'online task',
+        auto_cleanup: false,
+      });
+      expect(first.status).toBe('completed');
+      // The JSON line arrived in two chunks (and without a trailing newline).
+      expect(first.summary).toBe('all done');
+      expect(sandboxRuns).toHaveLength(1);
+      expect(sandboxRuns[0]).not.toContain('none');
+
+      const sameAgain = await executor.delegateTask({
+        profile_id: online.id,
+        repo_path: '/Users/dev/policy-repo',
+        prompt: 'online task 2',
+        auto_cleanup: false,
+      });
+      expect(sameAgain.status).toBe('completed');
+      expect(sandboxRuns).toHaveLength(1);
+
+      const removalsBefore = removals;
+      const second = await executor.delegateTask({
+        profile_id: offline.id,
+        repo_path: '/Users/dev/policy-repo',
+        prompt: 'offline task',
+        auto_cleanup: false,
+      });
+      expect(second.status).toBe('completed');
+      expect(removals).toBe(removalsBefore + 1);
+      expect(sandboxRuns).toHaveLength(2);
+      const netIdx = sandboxRuns[1].indexOf('--network');
+      expect(sandboxRuns[1][netIdx + 1]).toBe('none');
+
+      await expect(
+        executor.delegateTask({
+          profile_id: online.id,
+          repo_path: '/Users/dev/policy-repo',
+          prompt: 'x',
+          base_ref: '--upload-pack=evil',
+        }),
+      ).rejects.toThrow(/Invalid git base_ref/);
+    } finally {
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

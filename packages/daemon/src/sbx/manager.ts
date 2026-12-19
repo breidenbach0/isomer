@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -25,6 +25,62 @@ export function isManagedSandboxName(name: string): boolean {
 }
 
 const SAFE_DOMAIN_RE = /^[a-zA-Z0-9.-]+$/;
+const IPV4_OR_CIDR_RE = /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/;
+const IPV6_OR_CIDR_RE = /^(?=.*:)[0-9a-fA-F:]+(\/\d{1,3})?$/;
+const PRIVATE_V4_RANGES = [
+  '10.0.0.0/8',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+  '169.254.0.0/16',
+  '100.64.0.0/10',
+];
+const PRIVATE_V6_RANGES = ['fc00::/7', 'fe80::/10'];
+const NETFILTER_IMAGE = 'isomer-netfilter:1';
+const NETFILTER_DOCKERFILE = [
+  'FROM debian:bookworm-slim',
+  'RUN apt-get update -qq \\',
+  ' && apt-get install -y -qq --no-install-recommends iptables \\',
+  ' && rm -rf /var/lib/apt/lists/*',
+  '',
+].join('\n');
+const SAFE_SANDBOX_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+
+export function isSafeSandboxName(name: string): boolean {
+  return SAFE_SANDBOX_NAME_RE.test(name) && isManagedSandboxName(name);
+}
+
+/** Rejects refs that git would parse as a command-line option. */
+export function assertSafeGitRef(ref: string, label = 'ref'): string {
+  if (!ref || ref.startsWith('-') || /[\s\0]/.test(ref)) {
+    throw new Error(`Invalid git ${label}: ${ref}`);
+  }
+  return ref;
+}
+
+/**
+ * Stable fingerprint of the network rules a sandbox was created with, so a
+ * warm sandbox is never reused under a different (e.g. stricter) policy.
+ */
+export function networkPolicyTag(rule: NetworkRule | undefined, offline: boolean): string {
+  const effectiveOffline = offline || rule?.mode === 'offline';
+  if (effectiveOffline) return 'offline';
+  if (!rule) return 'open';
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        rule.mode,
+        [...rule.allowed_domains].sort(),
+        [...rule.blocked_domains].sort(),
+        rule.block_lan,
+      ]),
+    )
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function shq(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
 
 export function resolveEffectiveNetworkRule(
   policy: NetworkPolicy,
@@ -242,41 +298,30 @@ export class SbxManager {
       resolved,
       'rev-parse',
       '--is-inside-work-tree',
-    ]);
-    if (check.exitCode !== 0 || check.stdout.trim() !== 'true') {
-      throw new Error(`Not a Git repository: ${resolved}`);
-    }
-
-    const top = await this.run(this.gitBin, [
-      '-C',
-      resolved,
-      'rev-parse',
       '--show-toplevel',
     ]);
-    const repoRoot =
-      top.exitCode === 0 && top.stdout.trim() ? top.stdout.trim() : resolved;
+    const [insideLine = '', topLine = ''] = check.stdout.split(/\r?\n/).map((l) => l.trim());
+    if (check.exitCode !== 0 || insideLine !== 'true') {
+      throw new Error(`Not a Git repository: ${resolved}`);
+    }
+    const repoRoot = topLine || resolved;
 
-    const head = await this.run(this.gitBin, ['-C', repoRoot, 'rev-parse', 'HEAD']);
+    const [head, branch, status] = await Promise.all([
+      this.run(this.gitBin, ['-C', repoRoot, 'rev-parse', 'HEAD']),
+      this.run(this.gitBin, ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD']),
+      this.run(this.gitBin, ['-C', repoRoot, 'status', '--porcelain']),
+    ]);
     if (head.exitCode !== 0) {
       throw new Error(
         `Git repository has no commits yet (${repoRoot}). Make an initial commit first.`,
       );
     }
 
-    const branch = await this.run(this.gitBin, [
-      '-C',
-      repoRoot,
-      'rev-parse',
-      '--abbrev-ref',
-      'HEAD',
-    ]);
-    const status = await this.run(this.gitBin, ['-C', repoRoot, 'status', '--porcelain']);
-
     return {
       repoRoot,
       isDirty: status.stdout.trim().length > 0,
       headSha: head.stdout.trim(),
-      currentBranch: branch.stdout.trim() || 'HEAD',
+      currentBranch: (branch.exitCode === 0 && branch.stdout.trim()) || 'HEAD',
     };
   }
 
@@ -313,6 +358,14 @@ export class SbxManager {
         }
       }
 
+      if (!effectiveOffline && rule?.mode === 'allowlist') {
+        // Domain allowlists need a filtering proxy; the container runtime has none.
+        // Refuse rather than silently start a container with open egress.
+        throw new Error(
+          'Allowlist network mode cannot be enforced by the container runtime. Switch this project to the MicroVM runtime, or set its network mode to "offline" or "allow all".',
+        );
+      }
+
       await this.run(this.dockerBin, ['rm', '-f', sandboxName], {
         env: dockerEnv,
         timeoutMs: 15_000,
@@ -346,8 +399,6 @@ export class SbxManager {
         dockerArgs.push('--memory', `${Math.floor(opts.memoryMb)}m`);
       }
       dockerArgs.push(
-        '-v',
-        `${repoPath}:/host-repo:ro`,
         '-w',
         '/workspace',
         this.containerImage,
@@ -365,15 +416,17 @@ export class SbxManager {
         );
       }
 
-      const cloneRes = await this.execInSandbox(
-        sandboxName,
-        `git config --global --add safe.directory '*' && rm -rf /workspace/* /workspace/.[!.]* 2>/dev/null || true && git clone /host-repo /workspace`,
-        { timeoutMs: 120_000 },
-      );
-      if (cloneRes.exitCode !== 0) {
-        throw new Error(
-          `Failed to clone repository inside container "${sandboxName}": ${cloneRes.stderr || cloneRes.stdout}`,
-        );
+      try {
+        if (!effectiveOffline && rule) {
+          await this.applyContainerFirewall(sandboxName, rule, dockerEnv);
+        }
+        await this.copyRepoIntoContainer(sandboxName, repoPath, dockerEnv);
+      } catch (err) {
+        await this.run(this.dockerBin, ['rm', '-f', sandboxName], {
+          env: dockerEnv,
+          timeoutMs: 15_000,
+        }).catch(() => {});
+        throw err;
       }
       return { sandboxName, workspaceRoot: '/workspace' };
     }
@@ -423,6 +476,160 @@ export class SbxManager {
     );
     const workspaceRoot = rootRes.stdout.trim() || repoPath;
     return { sandboxName, workspaceRoot };
+  }
+
+  /**
+   * Copies committed history into the container as a git bundle. The host
+   * working tree is never mounted, so untracked and ignored files (.env, keys)
+   * stay out of the sandbox.
+   */
+  private async copyRepoIntoContainer(
+    sandboxName: string,
+    repoPath: string,
+    dockerEnv: NodeJS.ProcessEnv,
+  ): Promise<void> {
+    const bundleInVm = '/tmp/isomer-src.bundle';
+    const bundleHost = join(
+      tmpdir(),
+      `isomer-src-${Date.now()}-${randomBytes(6).toString('hex')}.bundle`,
+    );
+    try {
+      const bundleRes = await this.run(
+        this.gitBin,
+        ['-C', repoPath, 'bundle', 'create', bundleHost, '--branches', '--tags', 'HEAD'],
+        { timeoutMs: 120_000 },
+      );
+      if (bundleRes.exitCode !== 0) {
+        throw new Error(
+          `Failed to bundle repository for container "${sandboxName}": ${bundleRes.stderr || bundleRes.stdout}`,
+        );
+      }
+      const cpRes = await this.run(
+        this.dockerBin,
+        ['cp', bundleHost, `${sandboxName}:${bundleInVm}`],
+        { env: dockerEnv, timeoutMs: 120_000 },
+      );
+      if (cpRes.exitCode !== 0) {
+        throw new Error(
+          `Failed to copy repository into container "${sandboxName}": ${cpRes.stderr || cpRes.stdout}`,
+        );
+      }
+    } finally {
+      rmSync(bundleHost, { force: true });
+    }
+
+    const cloneRes = await this.execInSandbox(
+      sandboxName,
+      `git config --global --add safe.directory '*' && { rm -rf /workspace/* /workspace/.[!.]* 2>/dev/null || true; } && git clone ${bundleInVm} /workspace; rc=$?; rm -f ${bundleInVm}; exit $rc`,
+      { timeoutMs: 120_000 },
+    );
+    if (cloneRes.exitCode !== 0) {
+      throw new Error(
+        `Failed to clone repository inside container "${sandboxName}": ${cloneRes.stderr || cloneRes.stdout}`,
+      );
+    }
+  }
+
+  private async ensureNetfilterImage(dockerEnv: NodeJS.ProcessEnv): Promise<void> {
+    const inspect = await this.run(this.dockerBin, ['image', 'inspect', NETFILTER_IMAGE], {
+      env: dockerEnv,
+      timeoutMs: 10_000,
+    });
+    if (inspect.exitCode === 0) return;
+    const build = await this.run(this.dockerBin, ['build', '-q', '-t', NETFILTER_IMAGE, '-'], {
+      env: dockerEnv,
+      stdin: NETFILTER_DOCKERFILE,
+      timeoutMs: 300_000,
+    });
+    if (build.exitCode !== 0) {
+      throw new Error(
+        `Failed to build the network firewall helper image: ${build.stderr || build.stdout}`,
+      );
+    }
+  }
+
+  /**
+   * Enforces "block LAN" and IP/CIDR block rules with iptables inside the
+   * container's network namespace. The rules are installed from a short-lived
+   * helper container that holds NET_ADMIN; the sandbox itself never gets that
+   * capability, so code running in it cannot remove them. Throws if the rules
+   * cannot be applied, so a sandbox never starts with weaker egress rules than
+   * configured.
+   */
+  private async applyContainerFirewall(
+    sandboxName: string,
+    rule: NetworkRule,
+    dockerEnv: NodeJS.ProcessEnv,
+  ): Promise<void> {
+    const blockedV4 = rule.blocked_domains.filter((d) => IPV4_OR_CIDR_RE.test(d));
+    const blockedV6 = rule.blocked_domains.filter((d) => IPV6_OR_CIDR_RE.test(d));
+    if (!rule.block_lan && blockedV4.length === 0 && blockedV6.length === 0) return;
+
+    await this.ensureNetfilterImage(dockerEnv);
+
+    // Keep DNS working when the configured resolver itself sits in a private range.
+    const resolv = await this.run(
+      this.dockerBin,
+      ['exec', sandboxName, 'cat', '/etc/resolv.conf'],
+      { env: dockerEnv, timeoutMs: 10_000 },
+    );
+    const nameservers = resolv.stdout
+      .split(/\r?\n/)
+      .map((l) => /^\s*nameserver\s+(\S+)/.exec(l)?.[1] ?? '')
+      .filter(Boolean);
+
+    const v4: string[] = ['iptables -A OUTPUT -o lo -j ACCEPT'];
+    const v6: string[] = ['ip6tables -A OUTPUT -o lo -j ACCEPT'];
+    for (const ns of nameservers) {
+      const target = IPV4_OR_CIDR_RE.test(ns) ? v4 : IPV6_OR_CIDR_RE.test(ns) ? v6 : null;
+      if (!target) continue;
+      const bin = target === v4 ? 'iptables' : 'ip6tables';
+      target.push(
+        `${bin} -A OUTPUT -d ${ns} -p udp --dport 53 -j ACCEPT`,
+        `${bin} -A OUTPUT -d ${ns} -p tcp --dport 53 -j ACCEPT`,
+      );
+    }
+    for (const cidr of [...blockedV4, ...(rule.block_lan ? PRIVATE_V4_RANGES : [])]) {
+      v4.push(`iptables -A OUTPUT -d ${cidr} -j REJECT`);
+    }
+    for (const cidr of [...blockedV6, ...(rule.block_lan ? PRIVATE_V6_RANGES : [])]) {
+      v6.push(`ip6tables -A OUTPUT -d ${cidr} -j REJECT`);
+    }
+
+    // IPv6 rules only matter (and only load) when the container has an IPv6 stack.
+    const script = [
+      'set -e',
+      ...v4,
+      'if [ -e /proc/net/if_inet6 ]; then',
+      ...v6.map((l) => `  ${l}`),
+      'fi',
+    ].join('\n');
+
+    const res = await this.run(
+      this.dockerBin,
+      [
+        'run',
+        '--rm',
+        '--network',
+        `container:${sandboxName}`,
+        '--cap-drop',
+        'ALL',
+        '--cap-add',
+        'NET_ADMIN',
+        '--cap-add',
+        'NET_RAW',
+        NETFILTER_IMAGE,
+        'sh',
+        '-c',
+        script,
+      ],
+      { env: dockerEnv, timeoutMs: 60_000 },
+    );
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `Failed to apply network rules to container "${sandboxName}": ${res.stderr || res.stdout}`,
+      );
+    }
   }
 
   async probeSandboxRoot(sandboxName: string): Promise<string | null> {
@@ -589,11 +796,13 @@ export class SbxManager {
     baseRef: string,
     remoteRef = 'HEAD',
   ): Promise<FetchBranchResult> {
+    assertSafeGitRef(baseRef, 'base_ref');
+    assertSafeGitRef(branchName, 'branch');
     let remoteName = `sandbox-${sandboxName}`;
 
     if (isContainerSandboxName(sandboxName)) {
       const bundleInVm = '/tmp/isomer-fetch.bundle';
-      const bundleHost = join(tmpdir(), `isomer-fetch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.bundle`);
+      const bundleHost = join(tmpdir(), `isomer-fetch-${Date.now()}-${randomBytes(6).toString('hex')}.bundle`);
       const createBundle = await this.execInSandbox(
         sandboxName,
         `git -C /workspace bundle create ${bundleInVm} ${remoteRef}`,
@@ -689,6 +898,7 @@ export class SbxManager {
     baseRef: string,
     branchName: string,
   ): Promise<string> {
+    assertSafeGitRef(baseRef, 'base_ref');
     const res = await this.run(this.gitBin, [
       '-C',
       repoPath,
@@ -707,54 +917,70 @@ export class SbxManager {
     return parseUnifiedDiffFiles(diff);
   }
 
+  /**
+   * Shell prefix that enters the task worktree when it exists and otherwise the
+   * sandbox's repository root, so callers need one exec instead of probe + exec.
+   */
+  private enterWorkdirScript(preferredWorkdir?: string | null): string {
+    const fallback = 'cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"';
+    return preferredWorkdir
+      ? `{ cd ${shq(preferredWorkdir)} 2>/dev/null || ${fallback}; } || exit 45`
+      : `${fallback} || exit 45`;
+  }
+
   async getSandboxFiles(
     sandboxName: string,
     preferredWorkdir?: string | null,
   ): Promise<TaskFileEntry[] | null> {
-    let workspaceRoot: string | null = null;
-    if (preferredWorkdir) {
-      const safeDir = `'${preferredWorkdir.replace(/'/g, `'\\''`)}'`;
-      const probe = await this.execInSandbox(
-        sandboxName,
-        `[ -d ${safeDir} ] && echo ${safeDir} || true`,
-        { timeoutMs: 8_000 },
-      );
-      if (probe.exitCode === 0 && probe.stdout.trim()) {
-        workspaceRoot = probe.stdout.trim();
-      }
-    }
-    if (!workspaceRoot) {
-      workspaceRoot = await this.probeSandboxRoot(sandboxName);
-    }
-    if (!workspaceRoot) return null;
+    const marker = `__ISOMER_${randomBytes(8).toString('hex')}__`;
+    const sep = `\n${marker}\n`;
+    const enter = this.enterWorkdirScript(preferredWorkdir);
 
-    const diffRes = await this.execInSandbox(sandboxName, 'git diff HEAD', {
-      workdir: workspaceRoot,
-      timeoutMs: 15_000,
-    });
-    const files = diffRes.exitCode === 0 ? parseUnifiedDiffFiles(diffRes.stdout) : [];
+    const res = await this.execInSandbox(
+      sandboxName,
+      `${enter}; git diff HEAD; printf '\\n%s\\n' ${marker}; git status --porcelain`,
+      { timeoutMs: 20_000 },
+    );
+    if (res.exitCode !== 0 && !res.stdout.includes(marker)) return null;
+
+    const sepIdx = res.stdout.indexOf(sep);
+    const diffText = sepIdx === -1 ? '' : res.stdout.slice(0, sepIdx);
+    const statusText = sepIdx === -1 ? '' : res.stdout.slice(sepIdx + sep.length);
+    const files = parseUnifiedDiffFiles(diffText);
     const seen = new Set(files.map((f) => f.path));
 
-    const statusRes = await this.execInSandbox(sandboxName, 'git status --porcelain', {
-      workdir: workspaceRoot,
-      timeoutMs: 10_000,
-    });
-    if (statusRes.exitCode === 0 && statusRes.stdout.trim()) {
-      const untrackedPaths = statusRes.stdout
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith('?? '))
-        .map((line) => line.slice(3).trim())
-        .filter((p) => p && !seen.has(p))
-        .slice(0, 25);
+    const untrackedPaths = statusText
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('?? '))
+      .map((line) => {
+        const raw = line.slice(3).trim();
+        // git C-quotes paths containing spaces or special characters
+        if (raw.startsWith('"') && raw.endsWith('"')) {
+          try {
+            return String(JSON.parse(raw));
+          } catch {
+            return raw.slice(1, -1);
+          }
+        }
+        return raw;
+      })
+      .filter((p) => p && !seen.has(p))
+      .slice(0, 25);
 
-      for (const relPath of untrackedPaths) {
-        const quoted = `'${relPath.replace(/'/g, `'\\''`)}'`;
-        const catRes = await this.execInSandbox(
-          sandboxName,
-          `head -n 150 -- ${quoted} 2>/dev/null || true`,
-          { workdir: workspaceRoot, timeoutMs: 5_000 },
-        );
-        const contentLines = catRes.stdout ? catRes.stdout.split(/\r?\n/) : [];
+    if (untrackedPaths.length > 0) {
+      // One exec for all untracked previews instead of one per file.
+      const script = [
+        enter,
+        ...untrackedPaths.map(
+          (p) => `printf '\\n%s\\n' ${marker}; head -n 150 -- ${shq(p)} 2>/dev/null || true`,
+        ),
+      ].join('; ');
+      const previews = await this.execInSandbox(sandboxName, script, { timeoutMs: 20_000 });
+      const segments = previews.stdout.split(sep).slice(1);
+
+      untrackedPaths.forEach((relPath, i) => {
+        const content = segments[i] ?? '';
+        const contentLines = content ? content.split(/\r?\n/) : [];
         if (contentLines.length > 0 && contentLines[contentLines.length - 1] === '') {
           contentLines.pop();
         }
@@ -773,7 +999,7 @@ export class SbxManager {
           deletions: 0,
           diff: diffLines.join('\n'),
         });
-      }
+      });
     }
 
     return files;
@@ -827,29 +1053,12 @@ export class SbxManager {
     sandboxName: string,
     preferredWorkdir?: string | null,
   ): Promise<string[] | null> {
-    let workspaceRoot: string | null = null;
-    if (preferredWorkdir) {
-      const safeDir = `'${preferredWorkdir.replace(/'/g, `'\\''`)}'`;
-      const probe = await this.execInSandbox(
-        sandboxName,
-        `[ -d ${safeDir} ] && echo ${safeDir} || true`,
-        { timeoutMs: 8_000 },
-      );
-      if (probe.exitCode === 0 && probe.stdout.trim()) {
-        workspaceRoot = probe.stdout.trim();
-      }
-    }
-    if (!workspaceRoot) {
-      workspaceRoot = await this.probeSandboxRoot(sandboxName);
-    }
-    if (!workspaceRoot) return null;
-
     const res = await this.execInSandbox(
       sandboxName,
-      `git ls-files 2>/dev/null | head -n 300 || find . -maxdepth 4 -not -path '*/.git/*' -not -path '*/node_modules/*' -type f | sed 's|^\\./||' | head -n 300`,
-      { workdir: workspaceRoot, timeoutMs: 10_000 },
+      `${this.enterWorkdirScript(preferredWorkdir)}; git ls-files 2>/dev/null | head -n 300 || find . -maxdepth 4 -not -path '*/.git/*' -not -path '*/node_modules/*' -type f | sed 's|^\\./||' | head -n 300`,
+      { timeoutMs: 10_000 },
     );
-    if (res.exitCode !== 0) return [];
+    if (res.exitCode !== 0) return null;
     return res.stdout
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -862,33 +1071,16 @@ export class SbxManager {
     preferredWorkdir?: string | null,
   ): Promise<string | null> {
     const clean = relPath.replace(/^\/+/, '').trim();
-    if (!clean || clean.includes('..')) {
+    if (!clean || clean.split('/').includes('..')) {
       throw new Error(`Invalid file path: ${relPath}`);
     }
-    let workspaceRoot: string | null = null;
-    if (preferredWorkdir) {
-      const safeDir = `'${preferredWorkdir.replace(/'/g, `'\\''`)}'`;
-      const probe = await this.execInSandbox(
-        sandboxName,
-        `[ -d ${safeDir} ] && echo ${safeDir} || true`,
-        { timeoutMs: 8_000 },
-      );
-      if (probe.exitCode === 0 && probe.stdout.trim()) {
-        workspaceRoot = probe.stdout.trim();
-      }
-    }
-    if (!workspaceRoot) {
-      workspaceRoot = await this.probeSandboxRoot(sandboxName);
-    }
-    if (!workspaceRoot) return null;
-
-    const safeFile = `'${clean.replace(/'/g, `'\\''`)}'`;
+    const safeFile = shq(clean);
     const res = await this.execInSandbox(
       sandboxName,
-      `[ -f ${safeFile} ] && head -c 65536 -- ${safeFile} || exit 44`,
-      { workdir: workspaceRoot, timeoutMs: 10_000 },
+      `${this.enterWorkdirScript(preferredWorkdir)}; [ -f ${safeFile} ] && head -c 65536 -- ${safeFile} || exit 44`,
+      { timeoutMs: 10_000 },
     );
-    if (res.exitCode === 44 || res.exitCode !== 0) return null;
+    if (res.exitCode !== 0) return null;
     return res.stdout;
   }
 
@@ -978,7 +1170,7 @@ export class SbxManager {
     const res = await this.run(
       this.dockerBin,
       ['stats', '--no-stream', '--format', '{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}'],
-      { env: resolveActiveDockerEnv(), timeoutMs: 3_000 },
+      { env: resolveActiveDockerEnv(), timeoutMs: 8_000 },
     ).catch(() => null);
     if (!res || res.exitCode !== 0) return stats;
     for (const line of res.stdout.split(/\r?\n/)) {
