@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it } from 'vitest';
+import { ResourceLimitError } from '../runner/executor.js';
 import {
   createOrchestratorMcpServer,
   type OrchestratorBackend,
@@ -60,6 +61,35 @@ describe('Orchestrator MCP server', () => {
     expect(res.isError).toBe(true);
     const content = res.content as Array<{ text: string }>;
     expect(content[0].text).toMatch(/Recursive isomer delegation is forbidden/i);
+
+    await client.close();
+    await server.close();
+  });
+
+  it('returns resource limit errors directly to the MCP orchestrator via isError', async () => {
+    const backend = makeFakeBackend();
+    backend.delegateTask = async () => {
+      throw new ResourceLimitError(
+        'Resource limit exceeded: cannot start a new container for "project-two".',
+      );
+    };
+    const server = createOrchestratorMcpServer(backend);
+    const client = new Client({ name: 'test-client', version: '0.1.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const res = await client.callTool({
+      name: 'delegate_task',
+      arguments: {
+        profile_id: 'prof_1',
+        repo_path: '/Users/dev/project-two',
+        prompt: 'Run task over budget',
+      },
+    });
+    expect(res.isError).toBe(true);
+    const content = res.content as Array<{ text: string }>;
+    expect(content[0].text).toMatch(/Resource limit exceeded.*project-two/);
 
     await client.close();
     await server.close();

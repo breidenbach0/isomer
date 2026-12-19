@@ -68,4 +68,46 @@ describe('StateStore', () => {
 
     store.close();
   });
+
+  it('persists network policy and resets all tables cleanly', () => {
+    const store = new StateStore(':memory:');
+    const defaults = store.getNetworkPolicy();
+    expect(defaults.global.mode).toBe('allow_all');
+    expect(defaults.global.block_lan).toBe(true);
+    expect(defaults.overrides).toEqual([]);
+
+    const saved = store.updateNetworkPolicy({
+      global: {
+        mode: 'allowlist',
+        allowed_domains: ['github.com'],
+        blocked_domains: [],
+        block_lan: true,
+      },
+      overrides: [
+        {
+          target: '/Users/dev/app',
+          label: 'app',
+          kind: 'project',
+          mode: 'offline',
+          allowed_domains: [],
+          blocked_domains: [],
+          block_lan: true,
+        },
+      ],
+    });
+    expect(saved.global.mode).toBe('allowlist');
+    expect(store.getNetworkPolicy().overrides[0]?.target).toBe('/Users/dev/app');
+
+    store.createProfile({
+      name: 'Claude',
+      provider: 'claude',
+      auth_mode: 'host_default',
+      auth_status: 'connected',
+    });
+    store.resetAll();
+    expect(store.listProfiles()).toHaveLength(0);
+    expect(store.listTasks()).toHaveLength(0);
+    expect(store.getNetworkPolicy().global.mode).toBe('allow_all');
+    store.close();
+  });
 });

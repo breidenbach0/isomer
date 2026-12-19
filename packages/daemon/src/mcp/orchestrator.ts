@@ -171,12 +171,24 @@ export function createOrchestratorMcpServer(
       async: z.boolean().optional(),
     },
     async (args) => {
-      assertNotWorker();
-      const validated = DelegateTaskSchema.parse(args);
-      const result = await backend.delegateTask(validated);
-      return {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-      };
+      try {
+        assertNotWorker();
+        const validated = DelegateTaskSchema.parse(args);
+        const result = await backend.delegateTask(validated);
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: err instanceof Error ? err.message : String(err),
+            },
+          ],
+        };
+      }
     },
   );
 

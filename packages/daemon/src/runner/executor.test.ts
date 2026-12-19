@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { StateStore } from '../db/store.js';
-import { SbxManager } from '../sbx/manager.js';
+import { projectSandboxName, SbxManager } from '../sbx/manager.js';
 import { EncryptedFileVault } from '../vault/secrets.js';
-import { TaskExecutor } from './executor.js';
+import { ResourceLimitError, TaskExecutor } from './executor.js';
 
 describe('TaskExecutor', () => {
   it('reuses one shared project MicroVM with isolated per-task worktrees and cleans worktree only', async () => {
@@ -250,6 +250,265 @@ describe('TaskExecutor', () => {
         true,
       );
       expect(spawnCount).toBe(2);
+    } finally {
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('immediately removes sandbox when its project directory was deleted', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'vm-swarm-reap-del-'));
+    const store = new StateStore(':memory:');
+    const vault = new EncryptedFileVault(join(dataDir, 'vault.enc'));
+    const removedNames: string[] = [];
+
+    const sbx = new SbxManager(async (cmd, args) => {
+      if ((cmd === 'docker' && args[0] === 'rm') || (cmd === 'sbx' && args[0] === 'rm')) {
+        removedNames.push(args[args.length - 1] ?? '');
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+
+    try {
+      const profile = store.createProfile({
+        name: 'Claude',
+        provider: 'claude',
+        auth_mode: 'host_default',
+        auth_status: 'connected',
+      });
+      const task = store.createTask({
+        profile_id: profile.id,
+        provider: 'claude',
+        repo_path: join(dataDir, 'does-not-exist-anymore'),
+        base_ref: 'main',
+        prompt: 'Old task',
+        create_worktree: false,
+        include_uncommitted: false,
+        auto_cleanup: false,
+        timeout_sec: 900,
+      });
+      store.updateTask(task.id, {
+        status: 'completed',
+        sandbox_name: 'isomer-ctr-deleted-deadbeef',
+        finished_at: new Date().toISOString(),
+      });
+
+      const executor = new TaskExecutor({
+        store,
+        vault,
+        sbx,
+        dataDir,
+        bridgeEntryScript: '/opt/vm-swarm/cli.js',
+      });
+
+      const result = await executor.reapExpiredSandboxes();
+      expect(result).toEqual([{ name: 'isomer-ctr-deleted-deadbeef', reason: 'deleted_project' }]);
+      expect(removedNames).toEqual(['isomer-ctr-deleted-deadbeef']);
+      expect(store.getTask(task.id)?.sandbox_name).toBeNull();
+    } finally {
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('removes orphaned Isomer sandboxes while ignoring unrelated containers', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'vm-swarm-reap-orphan-'));
+    const store = new StateStore(':memory:');
+    const vault = new EncryptedFileVault(join(dataDir, 'vault.enc'));
+    const removedNames: string[] = [];
+
+    const sbx = new SbxManager(async (cmd, args) => {
+      if (cmd === 'docker' && args[0] === 'ps') {
+        return {
+          exitCode: 0,
+          stdout: 'isomer-ctr-stale-12345678  Up 2 hours  (container)\npostgres-local  Up 2 hours  (container)\n',
+          stderr: '',
+        };
+      }
+      if (cmd === 'docker' && args[0] === 'rm') {
+        removedNames.push(args[args.length - 1] ?? '');
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+
+    try {
+      const executor = new TaskExecutor({
+        store,
+        vault,
+        sbx,
+        dataDir,
+        bridgeEntryScript: '/opt/vm-swarm/cli.js',
+      });
+
+      const result = await executor.reapExpiredSandboxes({ forceOrphans: true });
+      expect(result).toEqual([{ name: 'isomer-ctr-stale-12345678', reason: 'orphan' }]);
+      expect(removedNames).toEqual(['isomer-ctr-stale-12345678']);
+    } finally {
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('removes idle sandbox after vm_idle_ttl_sec expires', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'vm-swarm-reap-ttl-'));
+    const store = new StateStore(':memory:');
+    const vault = new EncryptedFileVault(join(dataDir, 'vault.enc'));
+    const removedNames: string[] = [];
+
+    const sbx = new SbxManager(async (cmd, args) => {
+      if ((cmd === 'docker' && args[0] === 'rm') || (cmd === 'sbx' && args[0] === 'rm')) {
+        removedNames.push(args[args.length - 1] ?? '');
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+
+    try {
+      store.updateSettings({ vm_idle_ttl_sec: 60 });
+      const profile = store.createProfile({
+        name: 'Claude',
+        provider: 'claude',
+        auth_mode: 'host_default',
+        auth_status: 'connected',
+      });
+      const task = store.createTask({
+        profile_id: profile.id,
+        provider: 'claude',
+        repo_path: dataDir,
+        base_ref: 'main',
+        prompt: 'Idle task',
+        create_worktree: false,
+        include_uncommitted: false,
+        auto_cleanup: false,
+        timeout_sec: 900,
+      });
+      store.updateTask(task.id, {
+        status: 'completed',
+        sandbox_name: 'isomer-ctr-idle-cafebabe',
+        finished_at: new Date(Date.now() - 120_000).toISOString(),
+      });
+
+      const executor = new TaskExecutor({
+        store,
+        vault,
+        sbx,
+        dataDir,
+        bridgeEntryScript: '/opt/vm-swarm/cli.js',
+      });
+
+      const result = await executor.reapExpiredSandboxes();
+      expect(result).toEqual([{ name: 'isomer-ctr-idle-cafebabe', reason: 'idle_ttl' }]);
+      expect(removedNames).toEqual(['isomer-ctr-idle-cafebabe']);
+      expect(store.getTask(task.id)?.sandbox_name).toBeNull();
+    } finally {
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a new project sandbox immediately when RAM/CPU budget is full and allows reusing an active project sandbox', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'vm-swarm-limit-'));
+    const store = new StateStore(':memory:');
+    const vault = new EncryptedFileVault(join(dataDir, 'vault.enc'));
+    const sbx = new SbxManager(async (cmd, args) => {
+      if (cmd === 'git' && args.includes('--is-inside-work-tree')) {
+        return { exitCode: 0, stdout: 'true\n', stderr: '' };
+      }
+      if (cmd === 'git' && args.includes('HEAD') && args[2] === 'rev-parse') {
+        return { exitCode: 0, stdout: 'deadbeef\n', stderr: '' };
+      }
+      if (cmd === 'git' && args[2] === 'status') {
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+      if (cmd === 'docker' && args[0] === 'exec' && args.at(-1)?.includes('rev-parse --show-toplevel')) {
+        return { exitCode: 0, stdout: '/workspace\n', stderr: '' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+
+    try {
+      store.updateSettings({
+        sandbox_runtime: 'container',
+        total_ram_budget_mb: 2048,
+        total_cpu_budget: 1,
+        vm_memory_mb: 2048,
+        vm_cpus: 1,
+        max_concurrent_vms: 1,
+      });
+      const profile = store.createProfile({
+        name: 'Claude',
+        provider: 'claude',
+        auth_mode: 'host_default',
+        auth_status: 'connected',
+      });
+
+      const activeTask = store.createTask({
+        profile_id: profile.id,
+        provider: 'claude',
+        repo_path: '/Users/dev/project-one',
+        base_ref: 'main',
+        prompt: 'Running task',
+        create_worktree: false,
+        include_uncommitted: false,
+        auto_cleanup: false,
+        timeout_sec: 900,
+      });
+      store.updateTask(activeTask.id, {
+        status: 'running',
+        sandbox_name: projectSandboxName('/Users/dev/project-one', 'container'),
+      });
+
+      const executor = new TaskExecutor({
+        store,
+        vault,
+        sbx,
+        dataDir,
+        bridgeEntryScript: '/opt/vm-swarm/cli.js',
+        resolveBinary: async () => '/usr/local/bin/claude',
+        spawnWorker: () => {
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          setTimeout(() => {
+            stdout.end();
+            stderr.end();
+          }, 5);
+          return {
+            stdout,
+            stderr,
+            kill: () => {},
+            exitPromise: new Promise((r) => setTimeout(() => r({ exitCode: 0 }), 10)),
+          };
+        },
+      });
+
+      // Second distinct project exceeds the configured 2 GB / 1 CPU budget
+      await expect(
+        executor.delegateTask({
+          profile_id: profile.id,
+          repo_path: '/Users/dev/project-two',
+          prompt: 'Start another project',
+          async: true,
+        }),
+      ).rejects.toThrow(ResourceLimitError);
+      await expect(
+        executor.delegateTask({
+          profile_id: profile.id,
+          repo_path: '/Users/dev/project-two',
+          prompt: 'Start another project',
+          async: true,
+        }),
+      ).rejects.toThrow(/Resource limit exceeded.*project-two.*2 GB \/ 2 GB RAM.*1 \/ 1 CPU/s);
+      // No task was created for project-two
+      expect(store.listTasks(100).length).toBe(1);
+
+      // Same active project reuses its existing sandbox and succeeds
+      const reusedTask = await executor.delegateTask({
+        profile_id: profile.id,
+        repo_path: '/Users/dev/project-one',
+        prompt: 'Another task in project-one',
+        async: true,
+      });
+      expect(reusedTask.repo_path).toBe('/Users/dev/project-one');
+      expect(store.listTasks(100).length).toBe(2);
     } finally {
       store.close();
       rmSync(dataDir, { recursive: true, force: true });

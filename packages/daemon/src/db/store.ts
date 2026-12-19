@@ -4,9 +4,11 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_DAEMON_SETTINGS,
+  DEFAULT_NETWORK_POLICY,
   type AuthStatus,
   type CreateProfileInput,
   type DaemonSettings,
+  type NetworkPolicy,
   type Profile,
   type TaskLogEvent,
   type TaskRecord,
@@ -391,6 +393,52 @@ export class StateStore {
       )
       .run(JSON.stringify(merged));
     return merged;
+  }
+
+  getNetworkPolicy(): NetworkPolicy {
+    const row = this.db
+      .prepare("SELECT value_json FROM settings WHERE key = 'network_policy'")
+      .get() as { value_json: string } | undefined;
+    if (!row) {
+      return {
+        global: {
+          ...DEFAULT_NETWORK_POLICY.global,
+          allowed_domains: [...DEFAULT_NETWORK_POLICY.global.allowed_domains],
+          blocked_domains: [...DEFAULT_NETWORK_POLICY.global.blocked_domains],
+        },
+        overrides: [],
+      };
+    }
+    const parsed = JSON.parse(row.value_json) as Partial<NetworkPolicy>;
+    return {
+      global: {
+        ...DEFAULT_NETWORK_POLICY.global,
+        ...(parsed.global ?? {}),
+        allowed_domains: Array.isArray(parsed.global?.allowed_domains)
+          ? parsed.global.allowed_domains
+          : [...DEFAULT_NETWORK_POLICY.global.allowed_domains],
+        blocked_domains: Array.isArray(parsed.global?.blocked_domains)
+          ? parsed.global.blocked_domains
+          : [...DEFAULT_NETWORK_POLICY.global.blocked_domains],
+      },
+      overrides: Array.isArray(parsed.overrides) ? parsed.overrides : [],
+    };
+  }
+
+  updateNetworkPolicy(policy: NetworkPolicy): NetworkPolicy {
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value_json) VALUES ('network_policy', ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
+      )
+      .run(JSON.stringify(policy));
+    return this.getNetworkPolicy();
+  }
+
+  resetAll(): void {
+    this.db.exec(
+      'BEGIN IMMEDIATE; DELETE FROM task_logs; DELETE FROM tasks; DELETE FROM profiles; DELETE FROM settings; COMMIT;',
+    );
   }
 
   close(): void {

@@ -33,11 +33,11 @@ interface Props {
 interface PresetDef {
   id: 'light' | 'balanced' | 'performance';
   name: string;
-  projects: number;
   totalRamMb: number;
   vmRamMb: number;
   totalCpus: number;
   vmCpus: number;
+  maxConcurrent: number;
   dotClass: string;
   recommended?: boolean;
 }
@@ -93,99 +93,94 @@ export function ResourceConfigurator({
 
   const runtime: SandboxRuntime = settings?.sandbox_runtime ?? 'container';
 
+  const deriveFromBudget = useMemo(() => {
+    return (
+      nextRuntime: SandboxRuntime,
+      nextRamBudgetMb: number,
+      nextCpuBudget: number,
+    ) => {
+      const safeRamBudget = Math.max(1024, Math.min(maxRamBudgetMb, floorTo512(nextRamBudgetMb)));
+      const safeCpuBudget = Math.max(1, Math.min(maxCpuBudget, Math.floor(nextCpuBudget)));
+      const baseRamMb =
+        nextRuntime === 'container' ? 2048 : totalGb <= 8 ? 2048 : 4096;
+      const baseCpus =
+        nextRuntime === 'container' ? 1 : totalGb <= 8 ? 1 : 2;
+      const vmRamMb = floorTo512(Math.min(baseRamMb, safeRamBudget));
+      const vmCpus = Math.max(1, Math.min(baseCpus, safeCpuBudget));
+      const maxConcurrent = Math.max(
+        1,
+        Math.min(Math.floor(safeRamBudget / vmRamMb), Math.floor(safeCpuBudget / vmCpus)),
+      );
+      return {
+        total_ram_budget_mb: safeRamBudget,
+        total_cpu_budget: safeCpuBudget,
+        max_concurrent_vms: maxConcurrent,
+        vm_memory_mb: vmRamMb,
+        vm_cpus: vmCpus,
+      };
+    };
+  }, [maxRamBudgetMb, maxCpuBudget, totalGb]);
+
   const presets = useMemo<PresetDef[]>(() => {
     const makePreset = (
       id: PresetDef['id'],
       name: string,
-      projects: number,
       ramFraction: number,
       cpuFraction: number,
       dotClass: string,
       recommended?: boolean,
     ): PresetDef => {
-      const safeProjects = Math.min(projects, maxCpuBudget);
-      const rawBudgetRam = Math.min(maxRamBudgetMb, floorTo512(totalRamMb * ramFraction));
-      const vmRamMb = floorTo512(rawBudgetRam / safeProjects);
-      const totalBudgetRam = vmRamMb * safeProjects;
+      const rawBudgetRam = Math.max(
+        1024,
+        Math.min(maxRamBudgetMb, floorTo512(totalRamMb * ramFraction)),
+      );
       const rawBudgetCpu = Math.max(
-        safeProjects,
+        1,
         Math.min(maxCpuBudget, Math.floor(totalCpus * cpuFraction)),
       );
-      const vmCpus = Math.max(1, Math.floor(rawBudgetCpu / safeProjects));
-      const totalBudgetCpu = vmCpus * safeProjects;
+      const calc = deriveFromBudget(runtime, rawBudgetRam, rawBudgetCpu);
 
       return {
         id,
         name,
-        projects: safeProjects,
-        totalRamMb: totalBudgetRam,
-        vmRamMb,
-        totalCpus: totalBudgetCpu,
-        vmCpus,
+        totalRamMb: calc.total_ram_budget_mb,
+        vmRamMb: calc.vm_memory_mb,
+        totalCpus: calc.total_cpu_budget,
+        vmCpus: calc.vm_cpus,
+        maxConcurrent: calc.max_concurrent_vms,
         dotClass,
         recommended,
       };
     };
 
-    if (runtime === 'container') {
-      return [
-        makePreset('light', 'Light', totalGb <= 8 ? 1 : 2, 0.25, 0.25, 'bg-emerald-400'),
-        makePreset(
-          'balanced',
-          'Balanced',
-          totalGb <= 8 ? 2 : 4,
-          0.5,
-          0.5,
-          'bg-emerald-400',
-          true,
-        ),
-        makePreset(
-          'performance',
-          'Performance',
-          totalGb <= 8 ? 3 : 6,
-          0.75,
-          0.75,
-          'bg-amber-400',
-        ),
-      ];
-    }
-
     return [
-      makePreset('light', 'Light', 1, 0.25, 0.25, 'bg-emerald-400'),
-      makePreset(
-        'balanced',
-        'Balanced',
-        totalGb <= 8 ? 1 : 2,
-        0.5,
-        0.5,
-        'bg-emerald-400',
-        true,
-      ),
-      makePreset(
-        'performance',
-        'Performance',
-        totalGb <= 8 ? 2 : 3,
-        0.75,
-        0.75,
-        'bg-amber-400',
-      ),
+      makePreset('light', 'Light', 0.25, 0.25, 'bg-emerald-400'),
+      makePreset('balanced', 'Balanced', 0.5, 0.5, 'bg-emerald-400', true),
+      makePreset('performance', 'Performance', 0.75, 0.75, 'bg-amber-400'),
     ];
-  }, [runtime, totalRamMb, totalCpus, totalGb, maxRamBudgetMb, maxCpuBudget]);
+  }, [runtime, totalRamMb, totalCpus, maxRamBudgetMb, maxCpuBudget, deriveFromBudget]);
 
-  const maxProjectsCap = runtime === 'container' ? 6 : 4;
-  const projectChoices = runtime === 'container' ? [1, 2, 4, 6] : [1, 2, 3, 4];
-
-  const [projects, setProjects] = useState(
-    Math.max(1, Math.min(maxProjectsCap, settings?.max_concurrent_vms ?? presets[1].projects)),
-  );
   const [ramBudgetMb, setRamBudgetMb] = useState(
     Math.min(
       maxRamBudgetMb,
-      Math.max(1024, floorTo512((settings?.max_concurrent_vms ?? 2) * (settings?.vm_memory_mb ?? 3072))),
+      Math.max(
+        1024,
+        floorTo512(
+          settings?.total_ram_budget_mb ??
+            (settings?.max_concurrent_vms ?? 2) * (settings?.vm_memory_mb ?? 2048),
+        ),
+      ),
     ),
   );
   const [cpuBudget, setCpuBudget] = useState(
-    Math.min(maxCpuBudget, Math.max(1, (settings?.max_concurrent_vms ?? 2) * (settings?.vm_cpus ?? 2))),
+    Math.min(
+      maxCpuBudget,
+      Math.max(
+        1,
+        settings?.total_cpu_budget ??
+          (settings?.max_concurrent_vms ?? 2) * (settings?.vm_cpus ?? 1),
+      ),
+    ),
   );
   const [idleTtlSec, setIdleTtlSec] = useState(settings?.vm_idle_ttl_sec ?? 1800);
   const [customOpen, setCustomOpen] = useState(showAdvanced);
@@ -196,14 +191,18 @@ export function ResourceConfigurator({
 
   useEffect(() => {
     if (!settings) return;
-    const p = Math.max(1, Math.min(maxProjectsCap, settings.max_concurrent_vms));
-    setProjects(p);
+    const nextRam =
+      settings.total_ram_budget_mb ??
+      settings.max_concurrent_vms * settings.vm_memory_mb;
+    const nextCpu =
+      settings.total_cpu_budget ??
+      settings.max_concurrent_vms * settings.vm_cpus;
     setRamBudgetMb(
-      Math.min(maxRamBudgetMb, Math.max(1024, floorTo512(p * settings.vm_memory_mb))),
+      Math.min(maxRamBudgetMb, Math.max(1024, floorTo512(nextRam))),
     );
-    setCpuBudget(Math.min(maxCpuBudget, Math.max(1, p * settings.vm_cpus)));
+    setCpuBudget(Math.min(maxCpuBudget, Math.max(1, Math.floor(nextCpu))));
     setIdleTtlSec(settings.vm_idle_ttl_sec);
-  }, [settings, maxRamBudgetMb, maxCpuBudget, maxProjectsCap]);
+  }, [settings, maxRamBudgetMb, maxCpuBudget]);
 
   // Poll install state while running
   useEffect(() => {
@@ -222,20 +221,6 @@ export function ResourceConfigurator({
     return () => clearInterval(timer);
   }, [installState, onRefreshRuntimes]);
 
-  function derivePerVm(nextProjects: number, nextRamBudget: number, nextCpuBudget: number) {
-    const safeProjects = Math.max(
-      1,
-      Math.min(nextProjects, nextCpuBudget, Math.floor(nextRamBudget / 512)),
-    );
-    const vmRamMb = floorTo512(nextRamBudget / safeProjects);
-    const vmCpus = Math.max(1, Math.floor(nextCpuBudget / safeProjects));
-    return {
-      max_concurrent_vms: safeProjects,
-      vm_memory_mb: vmRamMb,
-      vm_cpus: vmCpus,
-    };
-  }
-
   async function commit(patch: Partial<DaemonSettings>) {
     await onSave(patch);
     setSavedFlash(true);
@@ -244,16 +229,10 @@ export function ResourceConfigurator({
 
   async function selectRuntime(nextRuntime: SandboxRuntime) {
     if (nextRuntime === runtime) return;
-    const targetProjects =
-      nextRuntime === 'container' ? (totalGb <= 8 ? 2 : 4) : totalGb <= 8 ? 1 : 2;
-    const safeProjects = Math.min(targetProjects, maxCpuBudget);
-    const balancedRam = Math.min(maxRamBudgetMb, floorTo512(totalRamMb * 0.5));
-    const balancedCpu = Math.max(safeProjects, Math.min(maxCpuBudget, Math.floor(totalCpus * 0.5)));
-    const derived = derivePerVm(safeProjects, balancedRam, balancedCpu);
-    setProjects(derived.max_concurrent_vms);
-    setRamBudgetMb(derived.max_concurrent_vms * derived.vm_memory_mb);
-    setCpuBudget(derived.max_concurrent_vms * derived.vm_cpus);
-    await commit({ sandbox_runtime: nextRuntime, ...derived });
+    const nextDerived = deriveFromBudget(nextRuntime, ramBudgetMb, cpuBudget);
+    setRamBudgetMb(nextDerived.total_ram_budget_mb);
+    setCpuBudget(nextDerived.total_cpu_budget);
+    await commit({ sandbox_runtime: nextRuntime, ...nextDerived });
 
     // Auto-install/start headless engine in the background inside Settings (during Setup Wizard,
     // Step 01's Continue button drives the installation seamlessly).
@@ -267,19 +246,20 @@ export function ResourceConfigurator({
   }
 
   async function applyPreset(preset: PresetDef) {
-    setProjects(preset.projects);
     setRamBudgetMb(preset.totalRamMb);
     setCpuBudget(preset.totalCpus);
     await commit({
-      max_concurrent_vms: preset.projects,
+      total_ram_budget_mb: preset.totalRamMb,
+      total_cpu_budget: preset.totalCpus,
+      max_concurrent_vms: preset.maxConcurrent,
       vm_memory_mb: preset.vmRamMb,
       vm_cpus: preset.vmCpus,
     });
   }
 
-  const derived = derivePerVm(projects, ramBudgetMb, cpuBudget);
-  const usedRamMb = Math.min(totalRamMb, derived.max_concurrent_vms * derived.vm_memory_mb);
-  const usedCpus = Math.min(totalCpus, derived.max_concurrent_vms * derived.vm_cpus);
+  const derived = deriveFromBudget(runtime, ramBudgetMb, cpuBudget);
+  const usedRamMb = Math.min(totalRamMb, derived.total_ram_budget_mb);
+  const usedCpus = Math.min(totalCpus, derived.total_cpu_budget);
   const ramPct = Math.min(100, Math.round((usedRamMb / totalRamMb) * 100));
   const cpuPct = Math.min(100, Math.round((usedCpus / totalCpus) * 100));
 
@@ -289,9 +269,8 @@ export function ResourceConfigurator({
   const activePresetId =
     presets.find(
       (p) =>
-        p.projects === derived.max_concurrent_vms &&
-        p.vmRamMb === derived.vm_memory_mb &&
-        p.vmCpus === derived.vm_cpus,
+        p.totalRamMb === derived.total_ram_budget_mb &&
+        p.totalCpus === derived.total_cpu_budget,
     )?.id ?? null;
 
   const ctrInfo = runtimes?.container;
@@ -435,10 +414,7 @@ export function ResourceConfigurator({
                         </span>
                       )}
                     </div>
-                    <div className="text-xs text-zinc-300 font-medium whitespace-nowrap">
-                      {p.projects} {p.projects === 1 ? 'project' : 'projects'}
-                    </div>
-                    <div className="text-xs font-mono text-zinc-400 whitespace-nowrap">
+                    <div className="text-xs font-mono text-zinc-300 whitespace-nowrap">
                       {formatGb(p.totalRamMb)} · {p.totalCpus} CPU
                     </div>
                   </button>
@@ -489,9 +465,8 @@ export function ResourceConfigurator({
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-white/[0.06] text-xs text-zinc-500">
           <span>
-            Max {derived.max_concurrent_vms}{' '}
-            {runtime === 'container' ? 'containers' : 'project VMs'} ·{' '}
-            {formatGb(derived.vm_memory_mb)} RAM &amp; {derived.vm_cpus} CPU each
+            {formatGb(derived.vm_memory_mb)} RAM &amp; {derived.vm_cpus} CPU per{' '}
+            {runtime === 'container' ? 'container' : 'MicroVM'} · blocks new projects when budget is full
           </span>
           {savedFlash && (
             <span className="inline-flex items-center gap-1 text-emerald-400">
@@ -535,8 +510,8 @@ export function ResourceConfigurator({
               step={512}
               value={ramBudgetMb}
               onChange={(e) => setRamBudgetMb(Number(e.target.value))}
-              onPointerUp={() => void commit(derivePerVm(projects, ramBudgetMb, cpuBudget))}
-              onKeyUp={() => void commit(derivePerVm(projects, ramBudgetMb, cpuBudget))}
+              onPointerUp={() => void commit(deriveFromBudget(runtime, ramBudgetMb, cpuBudget))}
+              onKeyUp={() => void commit(deriveFromBudget(runtime, ramBudgetMb, cpuBudget))}
               className="w-full accent-indigo-500 cursor-pointer"
             />
           </div>
@@ -555,40 +530,10 @@ export function ResourceConfigurator({
               step={1}
               value={cpuBudget}
               onChange={(e) => setCpuBudget(Number(e.target.value))}
-              onPointerUp={() => void commit(derivePerVm(projects, ramBudgetMb, cpuBudget))}
-              onKeyUp={() => void commit(derivePerVm(projects, ramBudgetMb, cpuBudget))}
+              onPointerUp={() => void commit(deriveFromBudget(runtime, ramBudgetMb, cpuBudget))}
+              onKeyUp={() => void commit(deriveFromBudget(runtime, ramBudgetMb, cpuBudget))}
               className="w-full accent-indigo-500 cursor-pointer"
             />
-          </div>
-
-          <div className="pt-2.5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-medium text-zinc-200">Max active projects</span>
-            <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#09090b] border border-white/[0.08]">
-              {projectChoices.map((count) => {
-                const disabled = count > cpuBudget || count * 512 > ramBudgetMb;
-                const active = derived.max_concurrent_vms === count;
-                return (
-                  <button
-                    key={count}
-                    type="button"
-                    disabled={disabled}
-                    onClick={() => {
-                      setProjects(count);
-                      void commit(derivePerVm(count, ramBudgetMb, cpuBudget));
-                    }}
-                    className={`w-8 py-1 rounded-md font-mono text-xs transition-colors ${
-                      active
-                        ? 'bg-zinc-100 text-zinc-950 font-medium cursor-pointer'
-                        : disabled
-                          ? 'text-zinc-600 opacity-40 cursor-not-allowed'
-                          : 'text-zinc-400 hover:text-zinc-100 cursor-pointer'
-                    }`}
-                  >
-                    {count}
-                  </button>
-                );
-              })}
-            </div>
           </div>
 
           {showAdvanced && (

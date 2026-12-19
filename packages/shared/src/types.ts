@@ -159,6 +159,8 @@ export interface DaemonSettings {
   max_concurrent_vms: number;
   vm_memory_mb: number;
   vm_cpus: number;
+  total_ram_budget_mb?: number;
+  total_cpu_budget?: number;
   default_timeout_sec: number;
   default_create_worktree: boolean;
   default_auto_cleanup: boolean;
@@ -215,4 +217,88 @@ export interface OAuthSessionState {
   urls: string[];
   output: string;
   error?: string;
+}
+
+export interface MonitorSandboxEntry {
+  name: string;
+  runtime: SandboxRuntime;
+  status: 'active' | 'idle' | 'orphaned' | 'project_deleted';
+  repo_path: string | null;
+  project_name: string | null;
+  repo_exists: boolean | null;
+  active_tasks: number;
+  total_tasks: number;
+  idle_sec: number | null;
+  ttl_remaining_sec: number | null;
+  cpu_pct: string | null;
+  mem_usage: string | null;
+  raw_line: string;
+}
+
+export interface MonitorSnapshot {
+  timestamp: string;
+  uptime_sec: number;
+  host: {
+    total_cpus: number;
+    load_avg_1m: number;
+    total_memory_mb: number;
+    used_memory_mb: number;
+    free_memory_mb: number;
+    memory_pct: number;
+  };
+  daemon: {
+    pid: number;
+    rss_mb: number;
+    active_tasks: number;
+    queued_tasks: number;
+    total_tasks: number;
+    max_concurrent_vms: number;
+    total_ram_budget_mb: number;
+    total_cpu_budget: number;
+    vm_memory_mb: number;
+    vm_cpus: number;
+    idle_ttl_sec: number;
+    reaper_interval_sec: number;
+    last_reap_at: string | null;
+    total_reaped: number;
+  };
+  sandboxes: MonitorSandboxEntry[];
+}
+
+export type NetworkMode = 'allow_all' | 'allowlist' | 'offline';
+
+export interface NetworkRule {
+  mode: NetworkMode;
+  allowed_domains: string[];
+  blocked_domains: string[];
+  block_lan: boolean;
+}
+
+export interface SandboxNetworkOverride extends NetworkRule {
+  target: string;
+  label: string;
+  kind: 'project' | 'sandbox';
+}
+
+export interface NetworkPolicy {
+  global: NetworkRule;
+  overrides: SandboxNetworkOverride[];
+}
+
+export const DEFAULT_NETWORK_POLICY: NetworkPolicy = {
+  global: {
+    mode: 'allow_all',
+    allowed_domains: ['github.com', 'registry.npmjs.org', 'pypi.org'],
+    blocked_domains: ['169.254.169.254'],
+    block_lan: true,
+  },
+  overrides: [],
+};
+
+export interface BackgroundServiceStatus {
+  supported: boolean;
+  platform: string;
+  installed: boolean;
+  running: boolean;
+  plist_or_unit_path: string | null;
 }

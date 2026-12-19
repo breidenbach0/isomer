@@ -14,7 +14,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { cpus, freemem, homedir, totalmem } from 'node:os';
+import { cpus, freemem, homedir, loadavg, totalmem } from 'node:os';
 import { basename, extname, join, normalize, resolve, sep } from 'node:path';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
@@ -24,8 +24,10 @@ import {
   DEFAULT_DAEMON_PORT,
   DelegateTaskSchema,
   InstallRuntimeSchema,
+  NetworkPolicySchema,
   UpdateProfileSchema,
   UpdateSettingsSchema,
+  type MonitorSnapshot,
   type TaskLogEvent,
   type TaskRecord,
 } from '@vm-swarm/shared';
@@ -36,11 +38,16 @@ import {
   createOrchestratorMcpServer,
 } from '../mcp/orchestrator.js';
 import { buildConnectSnippets } from '../mcp/snippets.js';
-import { TaskExecutor } from '../runner/executor.js';
+import { ResourceLimitError, TaskExecutor } from '../runner/executor.js';
 import { OAuthSessionManager } from '../runner/oauth.js';
 import { defaultCommandRunner, SbxManager } from '../sbx/manager.js';
 import { detectRuntimes, RuntimeInstaller } from '../sbx/runtimes.js';
 import { createDefaultSecretVault, type SecretVault } from '../vault/secrets.js';
+import {
+  getBackgroundServiceStatus,
+  installBackgroundService,
+  uninstallBackgroundService,
+} from './service.js';
 import { HttpsTunnelManager } from './tunnel.js';
 
 function escapeHtml(value: string): string {
@@ -102,6 +109,7 @@ export interface DaemonOptions {
   vault?: SecretVault;
   sbx?: SbxManager;
   autoStartTunnel?: boolean;
+  autoInstallService?: boolean;
 }
 
 export interface RunningDaemon {
@@ -134,7 +142,58 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
   executor.startTtlReaper();
 
   const orchestratorBackend = createLocalOrchestratorBackend(store, executor);
+  const startedAt = Date.now();
   const tunnel = new HttpsTunnelManager();
+  const serviceDisabledFile = join(dataDir, 'service-disabled.flag');
+
+  async function buildMonitorSnapshot(): Promise<MonitorSnapshot> {
+    const totalCpus = Math.max(1, cpus().length);
+    const totalMemoryMb = Math.round(totalmem() / (1024 * 1024));
+    const freeMemoryMb = Math.round(freemem() / (1024 * 1024));
+    const usedMemoryMb = Math.max(0, totalMemoryMb - freeMemoryMb);
+    const memoryPct =
+      totalMemoryMb > 0 ? Math.min(100, Math.round((usedMemoryMb / totalMemoryMb) * 100)) : 0;
+    const load1m = Math.round((loadavg()[0] ?? 0) * 100) / 100;
+    const tasks = store.listTasks(500);
+    const activeStatuses = new Set(['provisioning', 'running', 'fetching']);
+    const activeTasks = tasks.filter((t) => activeStatuses.has(t.status)).length;
+    const queuedTasks = tasks.filter((t) => t.status === 'queued').length;
+    const settings = store.getSettings();
+    const reaper = executor.getReaperStats();
+    const sandboxes = await executor.getMonitorSandboxes();
+
+    return {
+      timestamp: new Date().toISOString(),
+      uptime_sec: Math.floor((Date.now() - startedAt) / 1000),
+      host: {
+        total_cpus: totalCpus,
+        load_avg_1m: load1m,
+        total_memory_mb: totalMemoryMb,
+        used_memory_mb: usedMemoryMb,
+        free_memory_mb: freeMemoryMb,
+        memory_pct: memoryPct,
+      },
+      daemon: {
+        pid: process.pid,
+        rss_mb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+        active_tasks: activeTasks,
+        queued_tasks: queuedTasks,
+        total_tasks: tasks.length,
+        max_concurrent_vms: settings.max_concurrent_vms,
+        total_ram_budget_mb:
+          settings.total_ram_budget_mb ?? settings.max_concurrent_vms * settings.vm_memory_mb,
+        total_cpu_budget:
+          settings.total_cpu_budget ?? settings.max_concurrent_vms * settings.vm_cpus,
+        vm_memory_mb: settings.vm_memory_mb,
+        vm_cpus: settings.vm_cpus,
+        idle_ttl_sec: settings.vm_idle_ttl_sec,
+        reaper_interval_sec: reaper.intervalSec,
+        last_reap_at: reaper.lastReapAt,
+        total_reaped: reaper.totalReaped,
+      },
+      sandboxes,
+    };
+  }
   const customHttpsFile = join(dataDir, 'custom-https-url.txt');
   const oauthClients = new Map<string, string>();
   const oauthPending = new Map<
@@ -158,7 +217,31 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
       expiresAt: number;
     }
   >();
+  const oauthTokensFile = join(dataDir, 'mcp-oauth-tokens.json');
   const oauthTokens = new Set<string>();
+  if (existsSync(oauthTokensFile)) {
+    try {
+      const saved = JSON.parse(readFileSync(oauthTokensFile, 'utf8')) as unknown;
+      if (Array.isArray(saved)) {
+        for (const tok of saved) {
+          if (typeof tok === 'string' && tok.trim()) oauthTokens.add(tok);
+        }
+      }
+    } catch {
+      // ignore corrupted token file
+    }
+  }
+
+  function persistOAuthTokens(): void {
+    try {
+      writeFileSync(oauthTokensFile, JSON.stringify(Array.from(oauthTokens), null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+    } catch {
+      // ignore write errors
+    }
+  }
 
   function isExternalRequest(req: IncomingMessage): boolean {
     return Boolean(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']);
@@ -410,6 +493,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
         oauthCodes.delete(code);
         const accessToken = `isomer_tok_${randomUUID().replace(/-/g, '')}`;
         oauthTokens.add(accessToken);
+        persistOAuthTokens();
         sendJson(res, 200, {
           access_token: accessToken,
           token_type: 'Bearer',
@@ -884,7 +968,89 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
         }
       }
 
-      // Sandboxes live status
+      // Network policy, background service, reset & uninstall (localhost only)
+      if (method === 'GET' && pathname === '/api/network') {
+        sendJson(res, 200, store.getNetworkPolicy());
+        return;
+      }
+
+      if (method === 'PUT' && pathname === '/api/network') {
+        const parsed = NetworkPolicySchema.parse(await readJsonBody(req));
+        sendJson(res, 200, store.updateNetworkPolicy(parsed));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/service') {
+        sendJson(res, 200, getBackgroundServiceStatus());
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/service/install') {
+        rmSync(serviceDisabledFile, { force: true });
+        sendJson(res, 200, installBackgroundService(opts.cliEntryPath));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/service/uninstall') {
+        writeFileSync(serviceDisabledFile, '1', 'utf8');
+        sendJson(res, 200, uninstallBackgroundService());
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/system/reset') {
+        await executor.removeAllManagedSandboxes();
+        oauthTokens.clear();
+        rmSync(serviceDisabledFile, { force: true });
+        rmSync(oauthTokensFile, { force: true });
+        rmSync(customHttpsFile, { force: true });
+        rmSync(join(dataDir, 'vault.enc'), { force: true });
+        rmSync(join(dataDir, 'profiles'), { recursive: true, force: true });
+        store.resetAll();
+        sendJson(res, 200, { reset: true });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/system/uninstall') {
+        await executor.removeAllManagedSandboxes();
+        tunnel.stop();
+        uninstallBackgroundService();
+        oauthTokens.clear();
+        rmSync(join(homedir(), '.local', 'bin', 'isomer'), { force: true });
+        for (const entry of [
+          'mcp-oauth-tokens.json',
+          'custom-https-url.txt',
+          'vault.enc',
+          'daemon.pid',
+          'service-disabled.flag',
+        ]) {
+          rmSync(join(dataDir, entry), { force: true });
+        }
+        rmSync(join(dataDir, 'profiles'), { recursive: true, force: true });
+        store.resetAll();
+        sendJson(res, 200, { uninstalled: true });
+        setTimeout(() => process.exit(0), 400);
+        return;
+      }
+
+      // Sandboxes live status & Monitor telemetry (localhost only)
+      if (method === 'GET' && pathname === '/api/monitor') {
+        sendJson(res, 200, await buildMonitorSnapshot());
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/monitor/prune') {
+        const body = (await readJsonBody(req)) as Record<string, unknown>;
+        const removed = await executor.reapExpiredSandboxes({
+          forceOrphans: true,
+          includeIdle: Boolean(body.include_idle),
+        });
+        sendJson(res, 200, {
+          removed,
+          snapshot: await buildMonitorSnapshot(),
+        });
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/sandboxes') {
         const sandboxes = await sbx.listSandboxes();
         sendJson(res, 200, { sandboxes });
@@ -895,6 +1061,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
       if (sbMatch && method === 'DELETE') {
         const name = decodeURIComponent(sbMatch[1]);
         await sbx.removeSandbox(name);
+        executor.clearSandboxReference(name);
         sendJson(res, 200, { removed: name });
         return;
       }
@@ -922,7 +1089,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      sendJson(res, 400, { error: msg });
+      sendJson(res, err instanceof ResourceLimitError ? 409 : 400, { error: msg });
     }
   });
 
@@ -948,6 +1115,19 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
     }
     if (!startedCustom) {
       tunnel.startCloudflared(`http://${host}:${port}`);
+    }
+  }
+
+  const shouldAutoInstallService =
+    opts.autoInstallService ?? (process.env.VITEST !== 'true' && process.env.NODE_ENV !== 'test');
+  if (shouldAutoInstallService && !existsSync(serviceDisabledFile)) {
+    const svcStatus = getBackgroundServiceStatus();
+    if (svcStatus.supported && !svcStatus.installed) {
+      try {
+        installBackgroundService(opts.cliEntryPath);
+      } catch {
+        // non-fatal: user can retry in Settings -> General
+      }
     }
   }
 

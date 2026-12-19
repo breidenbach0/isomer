@@ -308,422 +308,107 @@
         padding: 0 4px;
       }
 
-      /* Interactive Cockpit Preview */
+      /* Interactive Live App Preview */
       .preview-section {
         padding: 16px 0 64px;
       }
 
-      .cockpit {
+      .preview-container {
+        width: 100%;
+        max-width: 1200px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+
+      .preview-window {
         border-radius: 18px;
-        border: 1px solid var(--border);
+        border: 1px solid rgba(255, 255, 255, 0.09);
         background: var(--bg);
         overflow: hidden;
-        display: grid;
-        grid-template-columns: 220px minmax(0, 1fr) 268px;
-        min-height: 410px;
-        box-shadow: 0 28px 80px -32px rgba(0, 0, 0, 0.85);
+        box-shadow: 0 32px 96px -36px rgba(0, 0, 0, 0.9);
       }
 
-      .ck-sidebar {
+      .preview-bar {
+        height: 44px;
+        padding: 0 12px;
         background: var(--sidebar);
-        border-right: 1px solid rgba(255, 255, 255, 0.06);
-        padding: 10px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
         display: flex;
-        flex-direction: column;
+        align-items: center;
+        justify-content: space-between;
         gap: 10px;
+        overflow-x: auto;
       }
 
-      .ck-cards {
+      .preview-pills {
         display: flex;
-        flex-direction: column;
-        gap: 6px;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: nowrap;
       }
 
-      .ck-nav-card {
-        border-radius: 10px;
-        border: 1px solid rgba(255, 255, 255, 0.06);
-        background: #0e0e12;
-        padding: 9px 11px;
+      .preview-pill {
+        appearance: none;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted);
         font-size: 12px;
         font-weight: 500;
-        color: #a1a1aa;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-      }
-
-      .ck-nav-card.active {
-        background: var(--card-active);
-        border-color: rgba(255, 255, 255, 0.14);
-        color: var(--fg);
-      }
-
-      .ck-nav-left {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-      }
-
-      .ck-recent {
-        border-top: 1px solid rgba(255, 255, 255, 0.06);
-        padding-top: 10px;
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-      }
-
-      .ck-recent-label {
-        font-size: 11px;
-        color: var(--dim);
-        padding: 0 8px 4px;
-      }
-
-      .ck-thread {
-        border-radius: 8px;
-        padding: 7px 8px;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        font-size: 12px;
-        color: #a1a1aa;
-      }
-
-      .ck-thread.active {
-        background: rgba(255, 255, 255, 0.08);
-        color: var(--fg);
-      }
-
-      .ck-thread-title {
-        display: flex;
-        align-items: center;
-        gap: 7px;
-        min-width: 0;
-      }
-
-      .ck-thread-title span {
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-      }
-
-      .ck-thread-title img {
-        width: 13px;
-        height: 13px;
-        flex-shrink: 0;
-      }
-
-      .ck-thread-title img.invert {
-        filter: invert(1);
-      }
-
-      .dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 999px;
-        flex-shrink: 0;
-      }
-
-      .dot-working {
-        background: var(--green);
-        animation: pulse 1.8s ease-in-out infinite;
-      }
-
-      .dot-attention {
-        background: var(--yellow);
-      }
-
-      .dot-idle {
-        background: var(--gray);
-      }
-
-      @keyframes pulse {
-        0%,
-        100% {
-          opacity: 1;
-        }
-        50% {
-          opacity: 0.35;
-        }
-      }
-
-      .ck-main {
-        display: flex;
-        flex-direction: column;
-        min-width: 0;
-      }
-
-      .ck-header {
-        height: 44px;
-        padding: 0 14px;
-        background: var(--sidebar);
-        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-      }
-
-      .ck-header-title {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 13px;
-        font-weight: 600;
-        min-width: 0;
-      }
-
-      .ck-header-title span {
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-      }
-
-      .ck-header-title img {
-        width: 15px;
-        height: 15px;
-      }
-
-      .ck-plus {
-        width: 26px;
-        height: 26px;
-        border-radius: 6px;
-        background: rgba(255, 255, 255, 0.08);
-        color: var(--fg);
-        border: 0;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
+        padding: 5px 10px;
+        border-radius: 7px;
         cursor: pointer;
-        flex-shrink: 0;
+        white-space: nowrap;
+        transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
       }
 
-      .ck-plus svg {
-        transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
-      }
-
-      .ck-chat {
-        flex: 1;
-        padding: 18px 20px;
-        display: flex;
-        flex-direction: column;
-        gap: 14px;
-      }
-
-      .ck-user-bubble {
-        align-self: flex-end;
-        max-width: 82%;
-        background: rgba(255, 255, 255, 0.08);
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        border-radius: 14px 14px 4px 14px;
-        padding: 9px 13px;
-        font-size: 12.5px;
-        color: #f4f4f5;
-      }
-
-      .ck-agent-msg {
-        display: flex;
-        align-items: flex-start;
-        gap: 10px;
-        font-size: 12.5px;
-        color: var(--text);
-        line-height: 1.5;
-      }
-
-      .ck-avatar {
-        width: 24px;
-        height: 24px;
-        border-radius: 999px;
-        background: var(--card);
-        border: 1px solid var(--border);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        flex-shrink: 0;
-        margin-top: 2px;
-      }
-
-      .ck-avatar img {
-        width: 13px;
-        height: 13px;
-      }
-
-      .ck-tool {
-        border-radius: 10px;
-        background: var(--card);
-        border: 1px solid rgba(255, 255, 255, 0.07);
-        padding: 8px 11px;
-        font-size: 11.5px;
-        color: #d4d4d8;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-      }
-
-      .ck-composer {
-        margin: 0 18px 16px;
-        border-radius: 14px;
-        background: #111115;
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        padding: 10px 12px;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        font-size: 12px;
-        color: var(--dim);
-      }
-
-      .ck-send {
-        width: 26px;
-        height: 26px;
-        border-radius: 8px;
-        background: #f4f4f5;
-        color: #09090b;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        flex-shrink: 0;
-      }
-
-      /* Right Split Side Panel */
-      .ck-panel {
-        background: var(--panel);
-        border-left: 1px solid rgba(255, 255, 255, 0.08);
-        display: flex;
-        flex-direction: column;
-        min-width: 0;
-      }
-
-      .ck-panel-bar {
-        height: 44px;
-        padding: 0 10px;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 6px;
-      }
-
-      .ck-panel-tabs {
-        display: flex;
-        align-items: center;
-        gap: 4px;
-        min-width: 0;
-      }
-
-      .ck-panel-tab {
-        appearance: none;
-        border: 0;
-        background: rgba(255, 255, 255, 0.08);
+      .preview-pill:hover {
         color: var(--fg);
-        border-radius: 6px;
-        padding: 4px 8px;
-        font-size: 11.5px;
+        background: rgba(255, 255, 255, 0.05);
+      }
+
+      .preview-pill.active {
+        color: var(--fg);
+        background: rgba(255, 255, 255, 0.09);
+        border-color: rgba(255, 255, 255, 0.12);
+      }
+
+      .preview-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+
+      .preview-action {
+        appearance: none;
         display: inline-flex;
         align-items: center;
         gap: 5px;
-        cursor: pointer;
-      }
-
-      .ck-panel-icon {
-        appearance: none;
-        border: 0;
-        background: transparent;
-        color: var(--muted);
-        width: 26px;
-        height: 26px;
-        border-radius: 6px;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        cursor: pointer;
-      }
-
-      .ck-panel-icon:hover {
-        color: var(--fg);
-        background: rgba(255, 255, 255, 0.06);
-      }
-
-      .ck-panel-body {
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        justify-content: center;
-        padding: 16px;
-      }
-
-      .ck-launcher {
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-      }
-
-      .ck-launch-item {
-        appearance: none;
-        border: 0;
-        background: transparent;
-        color: #e4e4e7;
-        font-size: 13px;
-        padding: 8px 10px;
-        border-radius: 8px;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        cursor: pointer;
-        transition: background 0.14s ease;
-        text-align: left;
-      }
-
-      .ck-launch-item:hover {
-        background: rgba(255, 255, 255, 0.06);
-      }
-
-      .ck-launch-left {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-      }
-
-      .ck-launch-key {
-        font-size: 11.5px;
-        color: var(--dim);
-        letter-spacing: 0.04em;
-      }
-
-      .ck-pane-view {
-        flex: 1;
-        padding: 14px;
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-        justify-content: flex-start;
-        font-size: 11.5px;
+        border: 1px solid var(--border);
+        background: var(--card);
         color: var(--text);
-      }
-
-      .ck-file-row {
-        padding: 7px 9px;
-        border-radius: 7px;
-        background: rgba(255, 255, 255, 0.03);
-        color: #d4d4d8;
         font-size: 11.5px;
+        font-weight: 500;
+        padding: 5px 10px;
+        border-radius: 7px;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
       }
 
-      .ck-diff-add {
-        color: #86efac;
-        background: rgba(34, 197, 94, 0.12);
-        padding: 3px 8px;
-        border-radius: 4px;
+      .preview-action:hover {
+        border-color: var(--border-strong);
+        color: var(--fg);
+        background: var(--card-active);
       }
 
-      .ck-diff-del {
-        color: #fca5a5;
-        background: rgba(239, 68, 68, 0.12);
-        padding: 3px 8px;
-        border-radius: 4px;
+      .preview-frame {
+        width: 100%;
+        height: min(700px, 78vh);
+        min-height: 580px;
+        border: 0;
+        display: block;
+        background: var(--bg);
       }
 
       /* Features */
@@ -835,26 +520,8 @@
 
       /* Responsive */
       @media (max-width: 900px) {
-        .cockpit {
-          grid-template-columns: 1fr;
-        }
-        .ck-sidebar {
-          border-right: 0;
-          border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-        }
-        .ck-recent {
-          display: none;
-        }
-        .ck-cards {
-          flex-direction: row;
-        }
-        .ck-nav-card {
-          flex: 1;
-          justify-content: center;
-        }
-        .ck-panel {
-          border-left: 0;
-          border-top: 1px solid rgba(255, 255, 255, 0.08);
+        .preview-frame {
+          height: 640px;
         }
       }
 
@@ -951,111 +618,37 @@
         </div>
       </section>
 
-      <!-- Interactive Cockpit Preview -->
-      <section class="preview-section">
-        <div class="container">
-          <div class="cockpit" aria-label="Interactive Isomer cockpit preview">
-            <aside class="ck-sidebar">
-              <div class="ck-cards">
-                <div class="ck-nav-card active">
-                  <span class="ck-nav-left">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-                    Threads
-                  </span>
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#71717a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                </div>
-                <div class="ck-nav-card">
-                  <span class="ck-nav-left">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
-                    Projects
-                  </span>
-                </div>
-                <div class="ck-nav-card">
-                  <span class="ck-nav-left">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>
-                    Artifacts
-                  </span>
-                </div>
+      <!-- Interactive Live App Preview -->
+      <section class="preview-section" id="preview">
+        <div class="preview-container">
+          <div class="preview-window" aria-label="Interactive Isomer app preview">
+            <div class="preview-bar">
+              <div class="preview-pills" role="tablist" aria-label="Preview views">
+                <button class="preview-pill active" type="button" data-preview-view="thread">Thread</button>
+                <button class="preview-pill" type="button" data-preview-view="overview">Overview</button>
+                <button class="preview-pill" type="button" data-preview-view="projects">Projects</button>
+                <button class="preview-pill" type="button" data-preview-view="artifacts">Artifacts</button>
+                <button class="preview-pill" type="button" data-preview-view="settings">Settings</button>
+                <button class="preview-pill" type="button" data-preview-view="wizard">Setup Wizard</button>
               </div>
-
-              <div class="ck-recent">
-                <div class="ck-recent-label">Recent</div>
-                <div class="ck-thread active">
-                  <span class="ck-thread-title">
-                    <img src="./logos/claude-color.svg" alt="Claude" />
-                    <span>Refactor OAuth refresh locks</span>
-                  </span>
-                  <span class="dot dot-working"></span>
-                </div>
-                <div class="ck-thread">
-                  <span class="ck-thread-title">
-                    <img src="./logos/openai.svg" class="invert" alt="Codex" />
-                    <span>SQLite WAL migration audit</span>
-                  </span>
-                  <span class="dot dot-attention"></span>
-                </div>
-                <div class="ck-thread">
-                  <span class="ck-thread-title">
-                    <img src="./logos/antigravity.svg" alt="Antigravity" />
-                    <span>SSE reconnect backoff hook</span>
-                  </span>
-                  <span class="dot dot-idle"></span>
-                </div>
-              </div>
-            </aside>
-
-            <div class="ck-main">
-              <div class="ck-header">
-                <div class="ck-header-title">
-                  <img src="./logos/claude-color.svg" alt="Claude" />
-                  <span>Refactor OAuth refresh locks &amp; tests</span>
-                </div>
-                <button class="ck-plus" id="ck-toggle" type="button" title="Toggle side panel" aria-label="Toggle side panel">
-                  <svg id="ck-plus-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="transform: rotate(45deg)">
-                    <path d="M5 12h14"/><path d="M12 5v14"/>
-                  </svg>
+              <div class="preview-actions">
+                <button class="preview-action" type="button" id="preview-reset" title="Reset interactive preview">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                  <span>Reset</span>
                 </button>
-              </div>
-
-              <div class="ck-chat">
-                <div class="ck-user-bubble">
-                  Refactor OAuth refresh locks &amp; add concurrency tests.
-                </div>
-                <div class="ck-agent-msg">
-                  <div class="ck-avatar">
-                    <img src="./logos/claude-color.svg" alt="Claude" />
-                  </div>
-                  <div>
-                    Serializing refresh calls per <span class="mono">profileId</span> with a single-flight promise map inside the isolated sandbox.
-                  </div>
-                </div>
-                <div class="ck-tool mono">
-                  <span>vm_edit_file packages/daemon/src/runner/oauth.ts (+28 -9)</span>
-                  <span style="color: #71717a">⌄</span>
-                </div>
-                <div class="ck-tool mono">
-                  <span>vm_write_file packages/daemon/src/runner/oauth.test.ts (+46 -0)</span>
-                  <span style="color: #71717a">⌄</span>
-                </div>
-              </div>
-
-              <div class="ck-composer">
-                <span>Continue this thread...</span>
-                <span class="ck-send">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>
-                </span>
+                <a class="preview-action" href="./app/?preview=1" target="_blank" rel="noopener noreferrer">
+                  <span>Fullscreen</span>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M7 7h10v10"/></svg>
+                </a>
               </div>
             </div>
-
-            <div class="ck-panel" id="ck-panel">
-              <div class="ck-panel-bar">
-                <div class="ck-panel-tabs" id="ck-panel-tabs"></div>
-                <button class="ck-panel-icon" id="ck-collapse" type="button" title="Close side panel" aria-label="Close side panel">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg>
-                </button>
-              </div>
-              <div class="ck-panel-body" id="ck-panel-body"></div>
-            </div>
+            <iframe
+              id="isomer-preview"
+              class="preview-frame"
+              src="./app/?preview=1"
+              title="Interactive Isomer App"
+              loading="eager"
+            ></iframe>
           </div>
         </div>
       </section>
@@ -1071,7 +664,7 @@
               </div>
               <h3>Containers or MicroVMs</h3>
               <p>
-                Run lightweight headless containers via Colima or full-kernel MicroVMs with hard-capped RAM and CPU budgets per project.
+                Run lightweight headless containers via Colima or full-kernel MicroVMs with hard-capped RAM and CPU budgets that reject over-budget projects directly via MCP.
               </p>
             </div>
 
@@ -1089,19 +682,19 @@
               <div class="feature-icon">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
               </div>
-              <h3>Automatic HTTPS MCP + OAuth 2.1</h3>
+              <h3>Automatic HTTPS MCP &amp; Background Service</h3>
               <p>
-                Starts an encrypted Cloudflare HTTPS tunnel by default (or accepts your custom domain) with PKCE consent and an external API firewall.
+                Runs by default as a launchd/systemd service with an encrypted Cloudflare HTTPS tunnel (or custom domain), OAuth 2.1 PKCE consent, and an external API firewall.
               </p>
             </div>
 
             <div class="feature-card">
               <div class="feature-icon">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
               </div>
-              <h3>Branch-Safe Git Worktrees</h3>
+              <h3>Live Monitor &amp; Network Rules</h3>
               <p>
-                Every delegated task writes to its own <span class="mono">agent/&lt;task-id&gt;</span> branch and isolated worktree without mutating your active checkout.
+                Inspect active sandboxes, auto-reap idle or deleted projects, and enforce global or per-sandbox allowlist, offline, and LAN-blocking rules on <span class="mono">agent/&lt;task-id&gt;</span> worktrees.
               </p>
             </div>
           </div>
@@ -1197,124 +790,39 @@
           }
         });
 
-        // Interactive cockpit right-panel preview
-        const panel = document.getElementById('ck-panel');
-        const panelTabs = document.getElementById('ck-panel-tabs');
-        const panelBody = document.getElementById('ck-panel-body');
-        const toggleBtn = document.getElementById('ck-toggle');
-        const plusSvg = document.getElementById('ck-plus-svg');
-        const collapseBtn = document.getElementById('ck-collapse');
+        // Sync quick-jump pills with embedded real Isomer app
+        const frame = document.getElementById('isomer-preview');
+        const resetBtn = document.getElementById('preview-reset');
+        const pills = Array.from(document.querySelectorAll('.preview-pill[data-preview-view]'));
 
-        let panelOpen = true;
-        let activePane = 'launcher';
-
-        const launcherHtml = `
-          <div class="ck-launcher">
-            <button class="ck-launch-item" type="button" data-pane="changes">
-              <span class="ck-launch-left">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="1.8"><path d="M12 3v14"/><path d="M5 10h14"/><path d="M5 21h14"/></svg>
-                <span>Changes</span>
-              </span>
-              <span class="ck-launch-key">⇧⌘D</span>
-            </button>
-            <button class="ck-launch-item" type="button" data-pane="browser">
-              <span class="ck-launch-left">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/></svg>
-                <span>Browser</span>
-              </span>
-              <span class="ck-launch-key">⇧⌘B</span>
-            </button>
-            <button class="ck-launch-item" type="button" data-pane="files">
-              <span class="ck-launch-left">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="1.8"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
-                <span>Files</span>
-              </span>
-              <span class="ck-launch-key">⇧⌘F</span>
-            </button>
-            <button class="ck-launch-item" type="button" data-pane="terminal">
-              <span class="ck-launch-left">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
-                <span>Terminal</span>
-              </span>
-              <span class="ck-launch-key">⌘J</span>
-            </button>
-          </div>
-        `;
-
-        const panes = {
-          changes: `
-            <div class="ck-pane-view mono">
-              <div style="color:#a1a1aa;margin-bottom:4px">packages/daemon/src/runner/oauth.ts</div>
-              <div class="ck-diff-del">- return this.executeRefresh(id);</div>
-              <div class="ck-diff-add">+ const existing = this.refreshLocks.get(id);</div>
-              <div class="ck-diff-add">+ if (existing) return existing;</div>
-            </div>`,
-          browser: `
-            <div class="ck-pane-view mono">
-              <div class="ck-file-row" style="color:#a1a1aa">http://localhost:3000</div>
-              <div style="padding:18px;border-radius:8px;background:#111114;color:#71717a;text-align:center;margin-top:8px">
-                Live sandbox preview
-              </div>
-            </div>`,
-          files: `
-            <div class="ck-pane-view mono">
-              <div class="ck-file-row">packages/daemon/src/runner/oauth.ts</div>
-              <div class="ck-file-row">packages/daemon/src/runner/oauth.test.ts</div>
-              <div class="ck-file-row">packages/daemon/src/server/tunnel.ts</div>
-              <div class="ck-file-row">packages/dashboard/src/App.tsx</div>
-            </div>`,
-          terminal: `
-            <div class="ck-pane-view mono">
-              <div class="ck-file-row" style="color:#34d399">● PID 4128 · vitest oauth.test.ts</div>
-              <div style="color:#a1a1aa;padding:4px 2px">✓ deduplicates 8 parallel calls (44ms)</div>
-              <div style="color:#a1a1aa;padding:4px 2px">✓ clears lock when refresh throws (9ms)</div>
-            </div>`,
-        };
-
-        function renderPanel() {
-          panel.style.display = panelOpen ? 'flex' : 'none';
-          plusSvg.style.transform = panelOpen ? 'rotate(45deg)' : 'rotate(0deg)';
-          if (activePane === 'launcher') {
-            panelTabs.innerHTML = '';
-            panelBody.style.justifyContent = 'center';
-            panelBody.innerHTML = launcherHtml;
-            panelBody.querySelectorAll('[data-pane]').forEach((el) => {
-              el.addEventListener('click', () => {
-                activePane = el.dataset.pane;
-                renderPanel();
-              });
-            });
-          } else {
-            const label = activePane.charAt(0).toUpperCase() + activePane.slice(1);
-            panelTabs.innerHTML = `
-              <button class="ck-panel-tab" type="button" id="ck-back-tab">${label} <span style="color:#71717a">×</span></button>
-              <button class="ck-panel-icon" type="button" id="ck-add-tab" title="Launcher">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
-              </button>
-            `;
-            panelBody.style.justifyContent = 'flex-start';
-            panelBody.innerHTML = panes[activePane];
-            document.getElementById('ck-back-tab').addEventListener('click', () => {
-              activePane = 'launcher';
-              renderPanel();
-            });
-            document.getElementById('ck-add-tab').addEventListener('click', () => {
-              activePane = 'launcher';
-              renderPanel();
-            });
-          }
+        function setActivePill(view) {
+          pills.forEach((pill) => {
+            pill.classList.toggle('active', pill.dataset.previewView === view);
+          });
         }
 
-        toggleBtn.addEventListener('click', () => {
-          panelOpen = !panelOpen;
-          renderPanel();
-        });
-        collapseBtn.addEventListener('click', () => {
-          panelOpen = false;
-          renderPanel();
+        pills.forEach((pill) => {
+          pill.addEventListener('click', () => {
+            const view = pill.dataset.previewView;
+            setActivePill(view);
+            if (frame && frame.contentWindow) {
+              frame.contentWindow.postMessage({ type: 'isomer-preview-nav', view }, '*');
+            }
+          });
         });
 
-        renderPanel();
+        window.addEventListener('message', (e) => {
+          if (e.data && e.data.type === 'isomer-preview-state' && e.data.view) {
+            setActivePill(e.data.view);
+          }
+        });
+
+        if (resetBtn && frame) {
+          resetBtn.addEventListener('click', () => {
+            frame.src = './app/?preview=1';
+            setActivePill('thread');
+          });
+        }
       })();
     </script>
   </body>

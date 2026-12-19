@@ -132,14 +132,31 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (await isDaemonHealthy()) {
+      console.log(`isomer daemon already running at ${DAEMON_URL}`);
+      process.exit(0);
+    }
+
     mkdirSync(DATA_DIR, { recursive: true });
-    const daemon = await startDaemonServer({
-      host: HOST,
-      port: PORT,
-      dataDir: DATA_DIR,
-      dashboardDistDir: getDashboardDistDir(),
-      cliEntryPath: __filename,
-    });
+    let daemon: Awaited<ReturnType<typeof startDaemonServer>>;
+    try {
+      daemon = await startDaemonServer({
+        host: HOST,
+        port: PORT,
+        dataDir: DATA_DIR,
+        dashboardDistDir: getDashboardDistDir(),
+        cliEntryPath: __filename,
+      });
+    } catch (err) {
+      if (
+        (err as NodeJS.ErrnoException)?.code === 'EADDRINUSE' &&
+        (await isDaemonHealthy())
+      ) {
+        console.log(`isomer daemon already running at ${DAEMON_URL}`);
+        process.exit(0);
+      }
+      throw err;
+    }
     writeFileSync(PID_FILE, String(process.pid), 'utf8');
     console.log(`isomer daemon listening on http://${daemon.host}:${daemon.port}`);
 

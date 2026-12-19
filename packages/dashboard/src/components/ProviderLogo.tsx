@@ -41,7 +41,7 @@ interface IconEntry {
 }
 
 const LOCAL_ICONS: Record<string, IconEntry> = {
-  antigravity: { url: '/logos/antigravity.svg', invertOnDark: false },
+  antigravity: { url: `${import.meta.env.BASE_URL}logos/antigravity.svg`, invertOnDark: false },
   claude: { url: claudeColorUrl, invertOnDark: false },
   anthropic: { url: claudeColorUrl, invertOnDark: false },
   'claude-secondary': { url: claudeColorUrl, invertOnDark: false },

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   ArrowLeft,
   ChevronRight,
   Cpu,
@@ -8,6 +9,7 @@ import {
   Layers,
   Link2,
   MessageSquare,
+  Network,
   RotateCcw,
   Search,
   Settings,
@@ -25,7 +27,7 @@ import type {
   TaskLogEvent,
   TaskRecord,
 } from '@vm-swarm/shared';
-import { api, type ConnectSnippets } from './api';
+import { api, isPreviewMode, type ConnectSnippets } from './api';
 import { ArtifactsView } from './components/ArtifactsView';
 import { ProviderLogo } from './components/ProviderLogo';
 import { SearchModal } from './components/SearchModal';
@@ -41,6 +43,23 @@ import {
 import { loadLanguage, saveLanguage, t, type Language } from './i18n';
 
 type Tab = 'threads' | 'projects' | 'artifacts' | 'settings';
+type PreviewView = 'thread' | 'overview' | 'projects' | 'artifacts' | 'settings' | 'wizard';
+
+function getInitialPreviewView(): PreviewView {
+  if (typeof window === 'undefined') return 'thread';
+  const raw = new URLSearchParams(window.location.search).get('view');
+  if (
+    raw === 'thread' ||
+    raw === 'overview' ||
+    raw === 'projects' ||
+    raw === 'artifacts' ||
+    raw === 'settings' ||
+    raw === 'wizard'
+  ) {
+    return raw;
+  }
+  return 'thread';
+}
 
 function logoForTask(task: TaskRecord, profiles: Profile[]): string {
   const prof = profiles.find((p) => p.id === task.profile_id);
@@ -59,16 +78,36 @@ function repoBasename(p: string): string {
 }
 
 export function App() {
+  const previewMode = useMemo(() => isPreviewMode(), []);
+  const initialPreviewView = useMemo(
+    () => (previewMode ? getInitialPreviewView() : 'overview'),
+    [previewMode],
+  );
   const [ready, setReady] = useState(false);
-  const [showWelcome, setShowWelcome] = useState(true);
+  const [showWelcome, setShowWelcome] = useState(
+    previewMode ? initialPreviewView === 'wizard' : true,
+  );
+  const [uninstalled, setUninstalled] = useState(false);
   const [language, setLanguage] = useState<Language>(() => loadLanguage());
-  const [tab, setTab] = useState<Tab>('threads');
+  const [tab, setTab] = useState<Tab>(() => {
+    if (!previewMode) return 'threads';
+    if (initialPreviewView === 'projects') return 'projects';
+    if (initialPreviewView === 'artifacts') return 'artifacts';
+    if (initialPreviewView === 'settings') return 'settings';
+    return 'threads';
+  });
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [detectedClis, setDetectedClis] = useState<DetectedCli[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(() =>
+    previewMode && initialPreviewView === 'thread' ? 'demo_9f2a' : null,
+  );
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>((): Record<string, boolean> =>
+    previewMode && initialPreviewView === 'projects'
+      ? { '~/microvm-orchestrator': true }
+      : {},
+  );
   const [searchOpen, setSearchOpen] = useState(false);
   const [initialArtifactId, setInitialArtifactId] = useState<string | null>(null);
   const [logsByTask, setLogsByTask] = useState<Record<string, TaskLogEvent[]>>({});
@@ -80,6 +119,7 @@ export function App() {
 
   // Toggleable interactive demo threads (purely client-side; never touches state.db)
   const [demoEnabled, setDemoEnabled] = useState<boolean>(() => {
+    if (previewMode) return true;
     try {
       return localStorage.getItem('isomer_demo_hidden') !== '1';
     } catch {
@@ -275,9 +315,18 @@ export function App() {
   useEffect(() => {
     void refreshAll()
       .then((res) => {
-        setShowWelcome(res.profiles.length === 0);
+        if (previewMode) {
+          setShowWelcome(initialPreviewView === 'wizard' || res.profiles.length === 0);
+        } else {
+          setShowWelcome(res.profiles.length === 0);
+        }
       })
       .finally(() => setReady(true));
+
+    if (previewMode) {
+      setSseConnected(true);
+      return;
+    }
 
     const es = new EventSource('/api/stream');
     es.addEventListener('connected', () => setSseConnected(true));
@@ -303,7 +352,52 @@ export function App() {
     });
 
     return () => es.close();
-  }, [refreshAll]);
+  }, [refreshAll, previewMode, initialPreviewView]);
+
+  useEffect(() => {
+    if (!previewMode) return;
+    const onMessage = (e: MessageEvent) => {
+      const data = e.data as { type?: string; view?: PreviewView } | null;
+      if (!data || data.type !== 'isomer-preview-nav' || !data.view) return;
+      const view = data.view;
+      setUninstalled(false);
+      if (view === 'wizard') {
+        setShowWelcome(true);
+      } else if (view === 'thread') {
+        setShowWelcome(false);
+        setTab('threads');
+        setSelectedTaskId('demo_9f2a');
+      } else if (view === 'overview') {
+        setShowWelcome(false);
+        setTab('threads');
+        setSelectedTaskId(null);
+      } else if (view === 'projects') {
+        setShowWelcome(false);
+        setTab('projects');
+        setExpandedProjects({ '~/microvm-orchestrator': true });
+      } else if (view === 'artifacts') {
+        setShowWelcome(false);
+        setTab('artifacts');
+      } else if (view === 'settings') {
+        setShowWelcome(false);
+        setSettingsSection('general');
+        setTab('settings');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [previewMode]);
+
+  useEffect(() => {
+    if (!previewMode || window.parent === window) return;
+    let activeView: PreviewView = 'overview';
+    if (showWelcome) activeView = 'wizard';
+    else if (tab === 'settings') activeView = 'settings';
+    else if (tab === 'artifacts') activeView = 'artifacts';
+    else if (tab === 'projects') activeView = 'projects';
+    else if (selectedTaskId) activeView = 'thread';
+    window.parent.postMessage({ type: 'isomer-preview-state', view: activeView }, '*');
+  }, [previewMode, showWelcome, tab, selectedTaskId]);
 
   function openSettings(section: SettingsSection = 'general') {
     setSettingsSection(section);
@@ -375,6 +469,28 @@ export function App() {
     return demoEnabled ? [...realArtifacts, ...demoState.artifacts] : realArtifacts;
   }, [tasks, demoEnabled, demoState.artifacts]);
 
+  if (uninstalled) {
+    return (
+      <div className="min-h-screen bg-[#09090b] text-zinc-100 flex items-center justify-center p-6">
+        <div className="max-w-sm w-full rounded-2xl bg-[#111114] border border-white/[0.08] p-6 text-center space-y-3">
+          <h1 className="text-base font-semibold text-zinc-100">Isomer uninstalled</h1>
+          <p className="text-xs text-zinc-400 leading-relaxed">
+            The background service, sandboxes, local state, and CLI launcher have been removed. You can close this tab.
+          </p>
+          {previewMode && (
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="inline-flex items-center justify-center px-3.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-100 text-zinc-950 hover:bg-white cursor-pointer transition-colors"
+            >
+              Restart preview
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   if (!ready) {
     return (
       <div className="min-h-screen bg-[#09090b] flex items-center justify-center text-xs text-zinc-500">
@@ -420,6 +536,8 @@ export function App() {
   }> = [
     { id: 'general', label: t(language, 'general'), icon: SlidersHorizontal },
     { id: 'resources', label: t(language, 'resources'), icon: Cpu },
+    { id: 'monitor', label: t(language, 'monitor'), icon: Activity },
+    { id: 'network', label: t(language, 'network'), icon: Network },
     { id: 'providers', label: t(language, 'providers'), icon: Users },
     { id: 'models', label: t(language, 'models'), icon: Sparkles },
     { id: 'mcp', label: t(language, 'mcp'), icon: Link2 },
@@ -533,18 +651,20 @@ export function App() {
                 {t(language, 'setupWizard')}
               </button>
 
-              <button
-                type="button"
-                onClick={toggleDemo}
-                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                  demoEnabled
-                    ? 'bg-indigo-500/15 text-indigo-300'
-                    : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'
-                }`}
-              >
-                <FlaskConical className="w-3.5 h-3.5" />
-                Demo {demoEnabled ? 'ON' : 'OFF'}
-              </button>
+              {!previewMode && (
+                <button
+                  type="button"
+                  onClick={toggleDemo}
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                    demoEnabled
+                      ? 'bg-indigo-500/15 text-indigo-300'
+                      : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'
+                  }`}
+                >
+                  <FlaskConical className="w-3.5 h-3.5" />
+                  Demo {demoEnabled ? 'ON' : 'OFF'}
+                </button>
+              )}
 
               <button
                 type="button"
@@ -788,25 +908,27 @@ export function App() {
               <RotateCcw className="w-3.5 h-3.5 shrink-0" />
               <span>{t(language, 'setupWizard')}</span>
             </button>
-            <button
-              type="button"
-              onClick={toggleDemo}
-              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] transition-colors cursor-pointer"
-            >
-              <span className="flex items-center gap-2.5">
-                <FlaskConical className="w-3.5 h-3.5 shrink-0" />
-                <span>{t(language, 'demoThreads')}</span>
-              </span>
-              <span
-                className={`px-1.5 py-0.5 rounded text-xs font-mono ${
-                  demoEnabled
-                    ? 'bg-indigo-500/20 text-indigo-300'
-                    : 'bg-white/[0.05] text-zinc-500'
-                }`}
+            {!previewMode && (
+              <button
+                type="button"
+                onClick={toggleDemo}
+                className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] transition-colors cursor-pointer"
               >
-                {demoEnabled ? 'ON' : 'OFF'}
-              </span>
-            </button>
+                <span className="flex items-center gap-2.5">
+                  <FlaskConical className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t(language, 'demoThreads')}</span>
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded text-xs font-mono ${
+                    demoEnabled
+                      ? 'bg-indigo-500/20 text-indigo-300'
+                      : 'bg-white/[0.05] text-zinc-500'
+                  }`}
+                >
+                  {demoEnabled ? 'ON' : 'OFF'}
+                </span>
+              </button>
+            )}
           </div>
 
           {/* Clean Settings Button ONLY (gear icon + label) */}
@@ -876,11 +998,19 @@ export function App() {
             snippets={snippets}
             profiles={profiles}
             detectedClis={detectedClis}
+            projects={projectGroups.map((p) => ({ repoPath: p.repoPath, name: p.name }))}
             onRefreshRuntimes={refreshRuntimes}
             onUpdateSettings={handleUpdateSettings}
             onRefresh={async () => {
               await refreshAll();
             }}
+            onResetComplete={async () => {
+              await refreshAll();
+              setSelectedTaskId(null);
+              setTab('threads');
+              setShowWelcome(true);
+            }}
+            onUninstalled={() => setUninstalled(true)}
           />
         )}
       </main>

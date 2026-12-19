@@ -3,11 +3,44 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import type { SandboxProcessInfo, SandboxRuntime, TaskFileEntry } from '@vm-swarm/shared';
+import type {
+  NetworkPolicy,
+  NetworkRule,
+  SandboxProcessInfo,
+  SandboxRuntime,
+  TaskFileEntry,
+} from '@vm-swarm/shared';
 import { ISOMER_COLIMA_PROFILE, resolveActiveDockerEnv } from './runtimes.js';
 
 export function isContainerSandboxName(name: string): boolean {
   return name.startsWith('isomer-ctr-');
+}
+
+export function isManagedSandboxName(name: string): boolean {
+  return (
+    name.startsWith('isomer-ctr-') ||
+    name.startsWith('isomer-proj-') ||
+    name.startsWith('sbx-vm-')
+  );
+}
+
+const SAFE_DOMAIN_RE = /^[a-zA-Z0-9.-]+$/;
+
+export function resolveEffectiveNetworkRule(
+  policy: NetworkPolicy,
+  sandboxName: string,
+  repoPath: string,
+): NetworkRule {
+  const bySandbox = policy.overrides.find(
+    (o) => o.kind === 'sandbox' && o.target === sandboxName,
+  );
+  if (bySandbox) return bySandbox;
+  const cleanRepo = repoPath.replace(/\/+$/, '');
+  const byProject = policy.overrides.find(
+    (o) => o.kind === 'project' && o.target.replace(/\/+$/, '') === cleanRepo,
+  );
+  if (byProject) return byProject;
+  return policy.global;
 }
 
 export function projectSandboxName(
@@ -255,8 +288,11 @@ export class SbxManager {
   async createCloneSandbox(
     sandboxName: string,
     repoPath: string,
-    opts?: { offline?: boolean; cpus?: number; memoryMb?: number },
+    opts?: { offline?: boolean; cpus?: number; memoryMb?: number; networkRule?: NetworkRule },
   ): Promise<{ sandboxName: string; workspaceRoot: string }> {
+    const rule = opts?.networkRule;
+    const effectiveOffline = Boolean(opts?.offline) || rule?.mode === 'offline';
+
     if (isContainerSandboxName(sandboxName)) {
       let dockerEnv = resolveActiveDockerEnv();
       const probeInfo = await this.run(this.dockerBin, ['info', '--format', '{{.ServerVersion}}'], {
@@ -282,8 +318,26 @@ export class SbxManager {
         timeoutMs: 15_000,
       }).catch(() => {});
       const dockerArgs = ['run', '-d', '--name', sandboxName];
-      if (opts?.offline) {
+      if (effectiveOffline) {
         dockerArgs.push('--network', 'none');
+      } else if (rule) {
+        for (const domain of rule.blocked_domains) {
+          if (SAFE_DOMAIN_RE.test(domain)) {
+            dockerArgs.push('--add-host', `${domain}:127.0.0.1`);
+          }
+        }
+      }
+      if (rule) {
+        dockerArgs.push(
+          '-e',
+          `ISOMER_NETWORK_MODE=${effectiveOffline ? 'offline' : rule.mode}`,
+          '-e',
+          `ISOMER_ALLOWED_DOMAINS=${rule.allowed_domains.join(',')}`,
+          '-e',
+          `ISOMER_BLOCKED_DOMAINS=${rule.blocked_domains.join(',')}`,
+          '-e',
+          `ISOMER_BLOCK_LAN=${rule.block_lan ? '1' : '0'}`,
+        );
       }
       if (opts?.cpus && opts.cpus > 0) {
         dockerArgs.push('--cpus', String(Math.floor(opts.cpus)));
@@ -325,8 +379,27 @@ export class SbxManager {
     }
 
     const args = ['create', '--no-progress', '--name', sandboxName, '--clone'];
-    if (opts?.offline) {
+    if (effectiveOffline) {
       args.push('--deny-network', '*');
+    } else if (rule?.mode === 'allowlist') {
+      args.push('--deny-network', '*');
+      for (const domain of rule.allowed_domains) {
+        args.push('--allow-network', domain);
+      }
+    } else if (rule) {
+      for (const domain of rule.blocked_domains) {
+        args.push('--deny-network', domain);
+      }
+      if (rule.block_lan) {
+        args.push(
+          '--deny-network',
+          '10.0.0.0/8',
+          '--deny-network',
+          '172.16.0.0/12',
+          '--deny-network',
+          '192.168.0.0/16',
+        );
+      }
     }
     if (opts?.cpus && opts.cpus > 0) {
       args.push('--cpus', String(Math.floor(opts.cpus)));
@@ -898,6 +971,25 @@ export class SbxManager {
       return;
     }
     await this.run(this.sbxBin, ['rm', '--force', sandboxName], { timeoutMs: 30_000 });
+  }
+
+  async getContainerStats(): Promise<Map<string, { cpuPct: string; memUsage: string }>> {
+    const stats = new Map<string, { cpuPct: string; memUsage: string }>();
+    const res = await this.run(
+      this.dockerBin,
+      ['stats', '--no-stream', '--format', '{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}'],
+      { env: resolveActiveDockerEnv(), timeoutMs: 3_000 },
+    ).catch(() => null);
+    if (!res || res.exitCode !== 0) return stats;
+    for (const line of res.stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const [name, cpuPct = '', memUsage = ''] = trimmed.split('\t');
+      if (name) {
+        stats.set(name.trim(), { cpuPct: cpuPct.trim(), memUsage: memUsage.trim() });
+      }
+    }
+    return stats;
   }
 
   async listSandboxes(): Promise<SandboxInfo[]> {

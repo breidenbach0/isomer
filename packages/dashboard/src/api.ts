@@ -1,8 +1,11 @@
 import type {
+  BackgroundServiceStatus,
   CreateProfileInput,
   DaemonSettings,
   DelegateTaskInput,
   DetectedCli,
+  MonitorSnapshot,
+  NetworkPolicy,
   OAuthSessionState,
   Profile,
   RuntimeInstallState,
@@ -18,6 +21,9 @@ import type {
   TaskTreeResponse,
   UpdateProfileInput,
 } from '@vm-swarm/shared';
+import { createPreviewApi, isPreviewMode } from './previewApi';
+
+export { isPreviewMode };
 
 export interface LocalRepo {
   name: string;
@@ -60,7 +66,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-export const api = {
+const realApi = {
   health: () =>
     apiFetch<{ status: string; version: string; host: string; port: number; data_dir: string }>(
       '/api/health',
@@ -81,6 +87,30 @@ export const api = {
       { method: 'POST' },
     ),
   snippets: () => apiFetch<ConnectSnippets>('/api/snippets'),
+  getMonitor: () => apiFetch<MonitorSnapshot>('/api/monitor'),
+  pruneMonitor: (includeIdle = false) =>
+    apiFetch<{ removed: Array<{ name: string; reason: string }>; snapshot: MonitorSnapshot }>(
+      '/api/monitor/prune',
+      {
+        method: 'POST',
+        body: JSON.stringify({ include_idle: includeIdle }),
+      },
+    ),
+  getNetwork: () => apiFetch<NetworkPolicy>('/api/network'),
+  updateNetwork: (policy: NetworkPolicy) =>
+    apiFetch<NetworkPolicy>('/api/network', {
+      method: 'PUT',
+      body: JSON.stringify(policy),
+    }),
+  getService: () => apiFetch<BackgroundServiceStatus>('/api/service'),
+  installService: () =>
+    apiFetch<BackgroundServiceStatus>('/api/service/install', { method: 'POST', body: '{}' }),
+  uninstallService: () =>
+    apiFetch<BackgroundServiceStatus>('/api/service/uninstall', { method: 'POST', body: '{}' }),
+  resetSystem: () =>
+    apiFetch<{ reset: boolean }>('/api/system/reset', { method: 'POST', body: '{}' }),
+  uninstallSystem: () =>
+    apiFetch<{ uninstalled: boolean }>('/api/system/uninstall', { method: 'POST', body: '{}' }),
   getTunnel: () => apiFetch<TunnelStatus>('/api/tunnel'),
   startTunnel: (customUrl?: string) =>
     apiFetch<TunnelStatus>('/api/tunnel/start', {
@@ -185,3 +215,14 @@ export const api = {
       method: 'DELETE',
     }),
 };
+
+const previewApi = createPreviewApi();
+
+export const api: typeof realApi = new Proxy(realApi, {
+  get(target, prop, receiver) {
+    if (isPreviewMode() && prop in previewApi) {
+      return (previewApi as Record<PropertyKey, unknown>)[prop];
+    }
+    return Reflect.get(target, prop, receiver);
+  },
+});

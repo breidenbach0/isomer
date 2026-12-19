@@ -81,6 +81,8 @@ export const UpdateSettingsSchema = z.object({
   max_concurrent_vms: z.number().int().min(1).max(32).optional(),
   vm_memory_mb: z.number().int().min(512).max(65536).optional(),
   vm_cpus: z.number().int().min(1).max(32).optional(),
+  total_ram_budget_mb: z.number().int().min(512).max(524288).optional(),
+  total_cpu_budget: z.number().int().min(1).max(256).optional(),
   default_timeout_sec: z.number().int().min(30).max(7200).optional(),
   default_create_worktree: z.boolean().optional(),
   default_auto_cleanup: z.boolean().optional(),
@@ -99,3 +101,30 @@ export const DEFAULT_DAEMON_SETTINGS = {
   default_auto_cleanup: true,
   vm_idle_ttl_sec: 1800,
 } as const;
+
+const DomainOrCidrSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(253)
+  .regex(/^[a-zA-Z0-9.*:/-]+$/, 'Invalid domain or CIDR pattern');
+
+export const NetworkModeSchema = z.enum(['allow_all', 'allowlist', 'offline']);
+
+export const NetworkRuleSchema = z.object({
+  mode: NetworkModeSchema,
+  allowed_domains: z.array(DomainOrCidrSchema).max(200),
+  blocked_domains: z.array(DomainOrCidrSchema).max(200),
+  block_lan: z.boolean(),
+});
+
+export const SandboxNetworkOverrideSchema = NetworkRuleSchema.extend({
+  target: z.string().trim().min(1).max(512),
+  label: z.string().trim().min(1).max(160),
+  kind: z.enum(['project', 'sandbox']),
+});
+
+export const NetworkPolicySchema = z.object({
+  global: NetworkRuleSchema,
+  overrides: z.array(SandboxNetworkOverrideSchema).max(200),
+});

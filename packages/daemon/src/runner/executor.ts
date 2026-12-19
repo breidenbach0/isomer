@@ -1,10 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type {
+  DaemonSettings,
   DelegateTaskInput,
+  MonitorSandboxEntry,
   ProviderId,
   SandboxRuntime,
   TaskAttachmentInput,
@@ -22,12 +24,27 @@ import {
 } from '../adapters/index.js';
 import type { StateStore } from '../db/store.js';
 import {
+  isContainerSandboxName,
+  isManagedSandboxName,
   projectSandboxName,
+  resolveEffectiveNetworkRule,
   SbxManager,
   taskWorktreePathInVm,
 } from '../sbx/manager.js';
 import type { SecretVault } from '../vault/secrets.js';
 import { TaskScheduler } from './queue.js';
+
+export class ResourceLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ResourceLimitError';
+  }
+}
+
+function formatBudgetGb(mb: number): string {
+  const gb = mb / 1024;
+  return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`;
+}
 
 export interface ProcessHandle {
   stdout: NodeJS.ReadableStream | null;
@@ -89,6 +106,10 @@ export class TaskExecutor extends EventEmitter {
     Promise<{ sandboxName: string; repoRootInVm: string; reused: boolean }>
   >();
   private ttlTimer: NodeJS.Timeout | null = null;
+  private startupSweepTimer: NodeJS.Timeout | null = null;
+  private lastReapAt: string | null = null;
+  private totalReaped = 0;
+  private readonly orphanFirstSeen = new Map<string, number>();
 
   constructor(opts: TaskExecutorOptions) {
     super();
@@ -106,6 +127,13 @@ export class TaskExecutor extends EventEmitter {
   }
 
   startTtlReaper(): void {
+    if (!this.startupSweepTimer) {
+      this.startupSweepTimer = setTimeout(() => {
+        this.startupSweepTimer = null;
+        void this.reapExpiredSandboxes();
+      }, 5_000);
+      this.startupSweepTimer.unref();
+    }
     if (this.ttlTimer) return;
     this.ttlTimer = setInterval(() => {
       void this.reapExpiredSandboxes();
@@ -114,14 +142,138 @@ export class TaskExecutor extends EventEmitter {
   }
 
   stopTtlReaper(): void {
+    if (this.startupSweepTimer) {
+      clearTimeout(this.startupSweepTimer);
+      this.startupSweepTimer = null;
+    }
     if (this.ttlTimer) {
       clearInterval(this.ttlTimer);
       this.ttlTimer = null;
     }
   }
 
-  async reapExpiredSandboxes(): Promise<void> {
+  getReaperStats(): { lastReapAt: string | null; totalReaped: number; intervalSec: number } {
+    return {
+      lastReapAt: this.lastReapAt,
+      totalReaped: this.totalReaped,
+      intervalSec: 60,
+    };
+  }
+
+  clearSandboxReference(sandboxName: string): void {
+    for (const task of this.store.listActiveSandboxTasks()) {
+      if (task.sandbox_name === sandboxName) {
+        this.store.updateTask(task.id, { sandbox_name: null });
+      }
+    }
+    this.orphanFirstSeen.delete(sandboxName);
+  }
+
+  async removeAllManagedSandboxes(): Promise<string[]> {
+    const names = new Set<string>();
+    for (const task of this.store.listActiveSandboxTasks()) {
+      if (task.sandbox_name) names.add(task.sandbox_name);
+    }
+    const live = await this.sbx.listSandboxes().catch(() => []);
+    for (const sb of live) {
+      if (isManagedSandboxName(sb.name)) names.add(sb.name);
+    }
+    const removed: string[] = [];
+    for (const name of names) {
+      await this.sbx.removeSandbox(name).catch(() => {});
+      this.orphanFirstSeen.delete(name);
+      removed.push(name);
+    }
+    return removed;
+  }
+
+  async reapExpiredSandboxes(opts?: {
+    includeIdle?: boolean;
+    forceOrphans?: boolean;
+  }): Promise<Array<{ name: string; reason: 'deleted_project' | 'idle_ttl' | 'orphan' }>> {
     const ttlMs = this.store.getSettings().vm_idle_ttl_sec * 1000;
+    const now = Date.now();
+    const activeStatuses = new Set(['queued', 'provisioning', 'running', 'fetching']);
+    const bySandbox = new Map<string, TaskRecord[]>();
+    const removed: Array<{ name: string; reason: 'deleted_project' | 'idle_ttl' | 'orphan' }> = [];
+
+    for (const task of this.store.listActiveSandboxTasks()) {
+      if (!task.sandbox_name) continue;
+      const list = bySandbox.get(task.sandbox_name) ?? [];
+      list.push(task);
+      bySandbox.set(task.sandbox_name, list);
+    }
+
+    // Layer 1 & 2: Deleted project directories and idle TTL expiration
+    for (const [sandboxName, tasks] of bySandbox.entries()) {
+      if (tasks.some((t) => activeStatuses.has(t.status))) continue;
+
+      const allProjectsDeleted =
+        tasks.length > 0 && tasks.every((t) => !existsSync(t.repo_path));
+      if (allProjectsDeleted) {
+        await this.sbx.removeSandbox(sandboxName).catch(() => {});
+        for (const t of tasks) {
+          this.store.updateTask(t.id, { sandbox_name: null });
+          this.log(t.id, 'system', `Removed sandbox ${sandboxName} (project directory deleted)`);
+        }
+        this.orphanFirstSeen.delete(sandboxName);
+        this.totalReaped++;
+        removed.push({ name: sandboxName, reason: 'deleted_project' });
+        continue;
+      }
+
+      const latestActivity = tasks.reduce((max, t) => {
+        const ref = t.finished_at ?? t.started_at ?? t.created_at;
+        const ts = ref ? Date.parse(ref) : 0;
+        return Math.max(max, Number.isFinite(ts) ? ts : 0);
+      }, 0);
+      if (opts?.includeIdle || (latestActivity > 0 && now - latestActivity > ttlMs)) {
+        await this.sbx.removeSandbox(sandboxName).catch(() => {});
+        for (const t of tasks) {
+          this.store.updateTask(t.id, { sandbox_name: null });
+          this.log(t.id, 'system', `Removed idle sandbox ${sandboxName} (TTL expired)`);
+        }
+        this.orphanFirstSeen.delete(sandboxName);
+        this.totalReaped++;
+        removed.push({ name: sandboxName, reason: 'idle_ttl' });
+      }
+    }
+
+    // Layer 3: Orphan reconciliation (managed sandboxes not tracked by SQLite)
+    const live = await this.sbx.listSandboxes().catch(() => []);
+    const liveNames = new Set(live.map((sb) => sb.name));
+    for (const tracked of Array.from(this.orphanFirstSeen.keys())) {
+      if (!liveNames.has(tracked) || bySandbox.has(tracked)) {
+        this.orphanFirstSeen.delete(tracked);
+      }
+    }
+
+    for (const sb of live) {
+      if (!isManagedSandboxName(sb.name)) continue;
+      if (bySandbox.has(sb.name)) continue;
+      if (this.projectBootLocks.has(sb.name)) continue;
+
+      const firstSeen = this.orphanFirstSeen.get(sb.name) ?? now;
+      this.orphanFirstSeen.set(sb.name, firstSeen);
+
+      if (opts?.forceOrphans || now - firstSeen >= 120_000) {
+        await this.sbx.removeSandbox(sb.name).catch(() => {});
+        this.orphanFirstSeen.delete(sb.name);
+        this.totalReaped++;
+        removed.push({ name: sb.name, reason: 'orphan' });
+      }
+    }
+
+    this.lastReapAt = new Date().toISOString();
+    return removed;
+  }
+
+  async getMonitorSandboxes(): Promise<MonitorSandboxEntry[]> {
+    const [live, stats] = await Promise.all([
+      this.sbx.listSandboxes().catch(() => []),
+      this.sbx.getContainerStats().catch(() => new Map<string, { cpuPct: string; memUsage: string }>()),
+    ]);
+    const ttlSec = this.store.getSettings().vm_idle_ttl_sec;
     const now = Date.now();
     const activeStatuses = new Set(['queued', 'provisioning', 'running', 'fetching']);
     const bySandbox = new Map<string, TaskRecord[]>();
@@ -133,20 +285,58 @@ export class TaskExecutor extends EventEmitter {
       bySandbox.set(task.sandbox_name, list);
     }
 
-    for (const [sandboxName, tasks] of bySandbox.entries()) {
-      if (tasks.some((t) => activeStatuses.has(t.status))) continue;
-      const latestFinish = tasks.reduce((max, t) => {
-        const ts = t.finished_at ? Date.parse(t.finished_at) : 0;
-        return Math.max(max, Number.isFinite(ts) ? ts : 0);
-      }, 0);
-      if (latestFinish > 0 && now - latestFinish > ttlMs) {
-        await this.sbx.removeSandbox(sandboxName).catch(() => {});
-        for (const t of tasks) {
-          this.store.updateTask(t.id, { sandbox_name: null });
-          this.log(t.id, 'system', `Removed idle project MicroVM ${sandboxName} (TTL expired)`);
+    const entries: MonitorSandboxEntry[] = [];
+    for (const sb of live) {
+      if (!isManagedSandboxName(sb.name)) continue;
+      const tasks = bySandbox.get(sb.name) ?? [];
+      const activeTasks = tasks.filter((t) => activeStatuses.has(t.status)).length;
+      const repoPath = tasks[0]?.repo_path ?? null;
+      const repoExists = repoPath ? existsSync(repoPath) : null;
+      const allDeleted =
+        tasks.length > 0 && tasks.every((t) => !existsSync(t.repo_path));
+
+      let idleSec: number | null = null;
+      let ttlRemainingSec: number | null = null;
+      if (tasks.length > 0 && activeTasks === 0) {
+        const latestActivity = tasks.reduce((max, t) => {
+          const ref = t.finished_at ?? t.started_at ?? t.created_at;
+          const ts = ref ? Date.parse(ref) : 0;
+          return Math.max(max, Number.isFinite(ts) ? ts : 0);
+        }, 0);
+        if (latestActivity > 0) {
+          idleSec = Math.max(0, Math.floor((now - latestActivity) / 1000));
+          ttlRemainingSec = Math.max(0, ttlSec - idleSec);
         }
       }
+
+      const status: MonitorSandboxEntry['status'] =
+        activeTasks > 0
+          ? 'active'
+          : tasks.length === 0
+            ? 'orphaned'
+            : allDeleted
+              ? 'project_deleted'
+              : 'idle';
+
+      const cStats = stats.get(sb.name);
+      entries.push({
+        name: sb.name,
+        runtime: isContainerSandboxName(sb.name) ? 'container' : 'microvm',
+        status,
+        repo_path: repoPath,
+        project_name: repoPath ? basename(repoPath.replace(/\/+$/, '')) || repoPath : null,
+        repo_exists: repoExists,
+        active_tasks: activeTasks,
+        total_tasks: tasks.length,
+        idle_sec: idleSec,
+        ttl_remaining_sec: ttlRemainingSec,
+        cpu_pct: cStats?.cpuPct || null,
+        mem_usage: cStats?.memUsage || null,
+        raw_line: sb.rawLine,
+      });
     }
+
+    return entries;
   }
 
   private hasOtherActiveTasksOnSandbox(sandboxName: string, excludeTaskId: string): boolean {
@@ -177,10 +367,16 @@ export class TaskExecutor extends EventEmitter {
       if (liveRoot) {
         return { sandboxName, repoRootInVm: liveRoot, reused: true };
       }
+      const networkRule = resolveEffectiveNetworkRule(
+        this.store.getNetworkPolicy(),
+        sandboxName,
+        repoPath,
+      );
       const created = await this.sbx.createCloneSandbox(sandboxName, repoPath, {
         offline: opts.offline,
         cpus: opts.cpus,
         memoryMb: opts.memoryMb,
+        networkRule,
       });
       return { sandboxName, repoRootInVm: created.workspaceRoot, reused: false };
     })();
@@ -201,6 +397,38 @@ export class TaskExecutor extends EventEmitter {
   private emitTaskUpdate(task: TaskRecord | null): void {
     if (task) {
       this.emit('task', task);
+    }
+  }
+
+  private assertResourceBudgetForProject(repoRoot: string, settings: DaemonSettings): void {
+    const sandboxName = projectSandboxName(repoRoot, settings.sandbox_runtime);
+    const occupied = new Set<string>();
+    for (const task of this.store.listActiveSandboxTasks()) {
+      if (task.sandbox_name) occupied.add(task.sandbox_name);
+    }
+    for (const name of this.projectBootLocks.keys()) {
+      occupied.add(name);
+    }
+    // Reusing an existing shared project sandbox uses zero additional RAM/CPU
+    if (occupied.has(sandboxName)) {
+      return;
+    }
+
+    const budgetRamMb =
+      settings.total_ram_budget_mb ?? settings.max_concurrent_vms * settings.vm_memory_mb;
+    const budgetCpus =
+      settings.total_cpu_budget ?? settings.max_concurrent_vms * settings.vm_cpus;
+    const usedRamMb = occupied.size * settings.vm_memory_mb;
+    const usedCpus = occupied.size * settings.vm_cpus;
+    const nextRamMb = usedRamMb + settings.vm_memory_mb;
+    const nextCpus = usedCpus + settings.vm_cpus;
+
+    if (occupied.size > 0 && (nextRamMb > budgetRamMb || nextCpus > budgetCpus)) {
+      const runtimeLabel = settings.sandbox_runtime === 'container' ? 'container' : 'MicroVM';
+      const projectName = basename(repoRoot) || repoRoot;
+      throw new ResourceLimitError(
+        `Resource limit exceeded: cannot start a new ${runtimeLabel} for "${projectName}" (requires ${formatBudgetGb(settings.vm_memory_mb)} RAM, ${settings.vm_cpus} CPU). Currently running ${occupied.size} project sandbox(es) using ${formatBudgetGb(usedRamMb)} / ${formatBudgetGb(budgetRamMb)} RAM and ${usedCpus} / ${budgetCpus} CPU. Stop or prune an idle sandbox in Isomer Settings → Monitor, call cleanup_task on finished tasks, or increase your resource limits in Settings → Resources.`,
+      );
     }
   }
 
@@ -226,6 +454,7 @@ export class TaskExecutor extends EventEmitter {
     }
 
     const settings = this.store.getSettings();
+    this.assertResourceBudgetForProject(repoInfo.repoRoot, settings);
     const task = this.store.createTask({
       profile_id: profile.id,
       provider: profile.provider,

@@ -28,6 +28,18 @@ jobs:
         run: |
           rm -rf repo
           git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build interactive dashboard preview
+        run: |
+          cd repo
+          npm ci
+          npm run build --workspace=@vm-swarm/shared
+          npm run build --workspace=@vm-swarm/dashboard
+          rm -rf site/app
+          cp -R packages/dashboard/dist site/app
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload artifact
