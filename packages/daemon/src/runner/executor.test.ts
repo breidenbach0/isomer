@@ -1,11 +1,13 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { StateStore } from '../db/store.js';
 import { projectSandboxName, SbxManager } from '../sbx/manager.js';
+import { CreateSharedEnvSchema } from '@vm-swarm/shared';
 import { EncryptedFileVault } from '../vault/secrets.js';
+import { SharedEnvService } from '../vault/shared-env.js';
 import { ResourceLimitError, TaskExecutor } from './executor.js';
 
 describe('TaskExecutor', () => {
@@ -623,6 +625,118 @@ describe('TaskExecutor', () => {
           base_ref: '--upload-pack=evil',
         }),
       ).rejects.toThrow(/Invalid git base_ref/);
+    } finally {
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('injects shared vault variables into sandbox commands and the worker, and redacts them from logs', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'isomer-shared-env-exec-'));
+    const store = new StateStore(':memory:');
+    const vault = new EncryptedFileVault(join(dataDir, 'vault.enc'));
+    const sharedEnv = new SharedEnvService(store, vault);
+    const SECRET = 'postgres://app:sup3r-s3cret@db:5432/app';
+    const sandboxCalls: Array<{ args: string[]; stdin?: string }> = [];
+    let alive = false;
+
+    const sbx = new SbxManager(async (cmd, args, opts) => {
+      if (cmd === 'git' && args.includes('--is-inside-work-tree')) {
+        return { exitCode: 0, stdout: 'true\n', stderr: '' };
+      }
+      if (cmd === 'git' && args.includes('HEAD') && args[2] === 'rev-parse') {
+        return { exitCode: 0, stdout: 'deadbeef\n', stderr: '' };
+      }
+      if (cmd === 'docker' && args[0] === 'run' && args.includes('--name')) alive = true;
+      if (cmd === 'docker' && args[0] === 'exec') {
+        sandboxCalls.push({ args, stdin: opts?.stdin });
+        if (args.at(-1)?.includes('rev-parse --show-toplevel')) {
+          return alive
+            ? { exitCode: 0, stdout: '/workspace\n', stderr: '' }
+            : { exitCode: 1, stdout: '', stderr: 'no such container' };
+        }
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+
+    try {
+      store.updateSettings({ sandbox_runtime: 'container' });
+      const profile = store.createProfile({
+        name: 'Claude',
+        provider: 'claude',
+        auth_mode: 'host_default',
+        auth_status: 'connected',
+      });
+      await sharedEnv.create(CreateSharedEnvSchema.parse({ name: 'DATABASE_URL', value: SECRET }));
+      await sharedEnv.create(
+        CreateSharedEnvSchema.parse({ name: 'NPM_TOKEN', value: 'npm_worker_token_1', target: 'worker' }),
+      );
+
+      let workerEnv: NodeJS.ProcessEnv = {};
+      let bridgeArgs: string[] = [];
+      let workerPrompt = '';
+      const executor = new TaskExecutor({
+        store,
+        vault,
+        sbx,
+        sharedEnv,
+        dataDir,
+        bridgeEntryScript: '/opt/isomer/cli.js',
+        resolveBinary: async () => '/usr/local/bin/claude',
+        spawnWorker: (inv) => {
+          workerEnv = inv.env;
+          workerPrompt = inv.args.at(-1) ?? '';
+          const cfgPath = inv.args[inv.args.indexOf('--mcp-config') + 1];
+          bridgeArgs = JSON.parse(readFileSync(cfgPath, 'utf8')).mcpServers.vm_bridge.args;
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          setTimeout(() => {
+            stdout.write(`${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: `connected to ${SECRET}` }] } })}\n`);
+            stdout.write(`${JSON.stringify({ type: 'result', result: `Done; used ${SECRET}` })}\n`);
+            stdout.end();
+            stderr.end();
+          }, 2);
+          return {
+            stdout,
+            stderr,
+            kill: () => {},
+            exitPromise: new Promise((r) => setTimeout(() => r({ exitCode: 0 }), 10)),
+          };
+        },
+      });
+
+      const task = await executor.delegateTask({
+        profile_id: profile.id,
+        repo_path: '/Users/dev/env-repo',
+        prompt: 'Run the integration tests',
+      });
+      expect(task.status).toBe('completed');
+
+      const envFile = `/tmp/isomer-env/${task.id}.env`;
+      // Values reach the sandbox on stdin only, never in a process argument list.
+      const write = sandboxCalls.find((c) => c.args.at(-1)?.includes(`cat > '${envFile}'`));
+      expect(write?.stdin).toContain(`export DATABASE_URL='${SECRET}'`);
+      expect(write?.stdin).not.toContain('NPM_TOKEN');
+      for (const call of sandboxCalls) {
+        expect(call.args.join(' ')).not.toContain('sup3r-s3cret');
+      }
+      expect(bridgeArgs).toEqual(expect.arrayContaining(['--env-file', envFile]));
+      expect(workerPrompt).toContain('$DATABASE_URL');
+      expect(workerPrompt).not.toContain('sup3r-s3cret');
+
+      // Worker-target variables go to the worker process, sandbox ones do not.
+      expect(workerEnv.NPM_TOKEN).toBe('npm_worker_token_1');
+      expect(workerEnv.DATABASE_URL).toBeUndefined();
+
+      // The env file is removed once the task ends.
+      expect(sandboxCalls.some((c) => c.args.at(-1) === `rm -f '${envFile}'`)).toBe(true);
+
+      const stored = store.getTask(task.id)!;
+      expect(stored.summary).toBe('Done; used [redacted:DATABASE_URL]');
+      const logs = store.getTaskLogs(task.id).map((l) => l.message).join('\n');
+      expect(logs).toContain('connected to [redacted:DATABASE_URL]');
+      expect(logs).not.toContain('sup3r-s3cret');
+      expect(logs).toContain('Injected shared variable(s) into sandbox commands: DATABASE_URL');
     } finally {
       store.close();
       rmSync(dataDir, { recursive: true, force: true });

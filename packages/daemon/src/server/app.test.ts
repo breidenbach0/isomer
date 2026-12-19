@@ -272,3 +272,100 @@ describe('daemon HTTP trust boundary', () => {
     expect((await call('DELETE', '/api/sandboxes/my-database')).status).toBe(400);
   });
 });
+
+describe('shared environment vault API', () => {
+  const SECRET = 'sk_live_vault_test_value_42';
+
+  it('stores secrets write-only, validates names and stays local', async () => {
+    const created = await call('POST', '/api/vault/env', {
+      headers: JSON_CT,
+      body: JSON.stringify({ name: 'PAYMENTS_KEY', value: SECRET, description: 'Stripe test key' }),
+    });
+    expect(created.status).toBe(201);
+    const entry = JSON.parse(created.body) as { id: string; value: unknown; secret: boolean };
+    expect(entry).toMatchObject({ value: null, secret: true });
+    expect(created.body).not.toContain(SECRET);
+
+    const listed = await call('GET', '/api/vault/env');
+    expect(listed.status).toBe(200);
+    expect(listed.body).toContain('PAYMENTS_KEY');
+    expect(listed.body).not.toContain(SECRET);
+
+    const dup = await call('POST', '/api/vault/env', {
+      headers: JSON_CT,
+      body: JSON.stringify({ name: 'PAYMENTS_KEY', value: 'other' }),
+    });
+    expect(dup.status).toBe(409);
+
+    const reserved = await call('POST', '/api/vault/env', {
+      headers: JSON_CT,
+      body: JSON.stringify({ name: 'LD_PRELOAD', value: '/tmp/evil.so' }),
+    });
+    expect(reserved.status).toBe(400);
+
+    const reveal = await call('PATCH', `/api/vault/env/${entry.id}`, {
+      headers: JSON_CT,
+      body: JSON.stringify({ secret: false }),
+    });
+    expect(reveal.status).toBe(400);
+    expect(reveal.body).not.toContain(SECRET);
+
+    expect((await call('GET', '/api/vault/env', { headers: VIA_TUNNEL })).status).toBe(403);
+    expect(
+      (await call('GET', '/api/vault/env', { headers: { 'x-vm-swarm-worker': '1' } })).status,
+    ).toBe(403);
+    expect(
+      (
+        await call('POST', '/api/vault/env', {
+          headers: { ...JSON_CT, origin: 'https://evil.example' },
+          body: JSON.stringify({ name: 'EVIL', value: 'x' }),
+        })
+      ).status,
+    ).toBe(403);
+  });
+
+  it('briefs orchestrators with variable names but never values', async () => {
+    const ctx = await call('GET', '/api/orchestrator/context');
+    expect(ctx.status).toBe(200);
+    const parsed = JSON.parse(ctx.body) as { instructions: string };
+    expect(parsed.instructions).toContain('`PAYMENTS_KEY`');
+    expect(ctx.body).not.toContain(SECRET);
+
+    // The same briefing is injected into MCP sessions at initialize.
+    const init = await call('POST', '/mcp', {
+      headers: { ...JSON_CT, accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'test', version: '0.0.0' },
+        },
+      }),
+    });
+    expect(init.status).toBe(200);
+    const dataLine = init.body.split('\n').find((l) => l.startsWith('data: '));
+    const message = JSON.parse(dataLine ? dataLine.slice(6) : init.body) as {
+      result: { instructions: string };
+    };
+    expect(message.result.instructions).toContain('# Isomer orchestrator briefing');
+    expect(message.result.instructions).toContain('`PAYMENTS_KEY`');
+    expect(init.body).not.toContain(SECRET);
+
+    const snippets = JSON.parse((await call('GET', '/api/snippets')).body) as {
+      orchestrator_system_prompt: string;
+    };
+    expect(snippets.orchestrator_system_prompt).toContain('`PAYMENTS_KEY`');
+  });
+
+  it('deletes entries', async () => {
+    const listed = JSON.parse((await call('GET', '/api/vault/env')).body) as Array<{ id: string }>;
+    for (const entry of listed) {
+      expect((await call('DELETE', `/api/vault/env/${entry.id}`)).status).toBe(200);
+      expect((await call('DELETE', `/api/vault/env/${entry.id}`)).status).toBe(404);
+    }
+    expect(JSON.parse((await call('GET', '/api/vault/env')).body)).toEqual([]);
+  });
+});

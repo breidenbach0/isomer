@@ -18,6 +18,8 @@ export function buildConnectSnippets(
   port: number,
   cliEntryPath: string,
   publicHttpsBase?: string | null,
+  /** Live orchestrator briefing; replaces the static system prompt when given. */
+  orchestratorInstructions?: string,
 ): ConnectSnippets {
   const localBase = `http://${host}:${port}`;
   const localMcpUrl = `${localBase}/mcp`;
@@ -72,7 +74,7 @@ Workflow:
     claude_add_http: `claude mcp add --transport http isomer "${activeMcpUrl}"`,
     codex_add_stdio: `codex mcp add isomer -- node "${cliEntryPath}" mcp`,
     mcp_json_config: mcpJson,
-    orchestrator_system_prompt: systemPrompt,
+    orchestrator_system_prompt: orchestratorInstructions ?? systemPrompt,
     gemini_chat_prompt: geminiChatPrompt,
   };
 }

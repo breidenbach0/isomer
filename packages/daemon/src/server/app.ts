@@ -22,6 +22,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import {
   ContinueTaskSchema,
   CreateProfileSchema,
+  CreateSharedEnvSchema,
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
   DelegateTaskSchema,
@@ -29,6 +30,7 @@ import {
   NetworkPolicySchema,
   UpdateProfileSchema,
   UpdateSettingsSchema,
+  UpdateSharedEnvSchema,
   type MonitorSnapshot,
   type TaskLogEvent,
   type TaskRecord,
@@ -45,6 +47,7 @@ import { OAuthSessionManager } from '../runner/oauth.js';
 import { defaultCommandRunner, isSafeSandboxName, SbxManager } from '../sbx/manager.js';
 import { detectRuntimes, RuntimeInstaller } from '../sbx/runtimes.js';
 import { createDefaultSecretVault, type SecretVault } from '../vault/secrets.js';
+import { SharedEnvError, SharedEnvService } from '../vault/shared-env.js';
 import {
   getBackgroundServiceStatus,
   installBackgroundService,
@@ -235,6 +238,7 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
 
   const store = opts.store ?? new StateStore(join(dataDir, 'state.db'));
   const vault = opts.vault ?? createDefaultSecretVault(dataDir);
+  const sharedEnv = new SharedEnvService(store, vault);
   const sbx = opts.sbx ?? new SbxManager();
   const oauth = new OAuthSessionManager(store, dataDir);
   const runtimeInstaller = new RuntimeInstaller();
@@ -242,12 +246,13 @@ export async function startDaemonServer(opts: DaemonOptions): Promise<RunningDae
     store,
     vault,
     sbx,
+    sharedEnv,
     dataDir,
     bridgeEntryScript: opts.cliEntryPath,
   });
   executor.startTtlReaper();
 
-  const orchestratorBackend = createLocalOrchestratorBackend(store, executor);
+  const orchestratorBackend = createLocalOrchestratorBackend(store, executor, sharedEnv);
   const startedAt = Date.now();
   const tunnel = new HttpsTunnelManager();
   const serviceDisabledFile = join(dataDir, 'service-disabled.flag');
@@ -580,7 +585,10 @@ ${body}
       // Recursion guard for any worker trying to talk back to /mcp or /api/tasks
       if (
         req.headers['x-vm-swarm-worker'] === '1' &&
-        (pathname === '/mcp' || pathname.startsWith('/api/tasks'))
+        (pathname === '/mcp' ||
+          pathname.startsWith('/api/tasks') ||
+          pathname.startsWith('/api/vault') ||
+          pathname.startsWith('/api/orchestrator'))
       ) {
         sendJson(res, 403, {
           error: 'Recursive vm-swarm delegation is forbidden inside a worker session.',
@@ -860,7 +868,21 @@ ${body}
             return;
           }
         }
-        const mcpServer = createOrchestratorMcpServer(orchestratorBackend);
+        const parsedBody =
+          method === 'POST' ? await readJsonBody(req, BODY_LIMIT_MCP) : undefined;
+        // The briefing only travels in the initialize result; skip building it
+        // for every other JSON-RPC call of the stateless transport.
+        const isInitialize = (Array.isArray(parsedBody) ? parsedBody : [parsedBody]).some(
+          (msg) =>
+            typeof msg === 'object' &&
+            msg !== null &&
+            (msg as { method?: unknown }).method === 'initialize',
+        );
+        const mcpServer = createOrchestratorMcpServer(orchestratorBackend, {
+          instructions: isInitialize
+            ? (await orchestratorBackend.getContext()).instructions
+            : undefined,
+        });
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
         });
@@ -869,8 +891,6 @@ ${body}
           void mcpServer.close();
         });
         await mcpServer.connect(transport);
-        const parsedBody =
-          method === 'POST' ? await readJsonBody(req, BODY_LIMIT_MCP) : undefined;
         await transport.handleRequest(req, res, parsedBody);
         return;
       }
@@ -939,9 +959,48 @@ ${body}
         sendJson(
           res,
           200,
-          buildConnectSnippets(host, port, opts.cliEntryPath, tunnel.getPublicUrl()),
+          buildConnectSnippets(
+            host,
+            port,
+            opts.cliEntryPath,
+            tunnel.getPublicUrl(),
+            (await orchestratorBackend.getContext()).instructions,
+          ),
         );
         return;
+      }
+
+      // Live orchestrator briefing (what `isomer mcp` and /mcp inject)
+      if (method === 'GET' && pathname === '/api/orchestrator/context') {
+        sendJson(res, 200, await orchestratorBackend.getContext());
+        return;
+      }
+
+      // Shared environment vault (localhost only; secret values are write-only)
+      if (pathname === '/api/vault/env') {
+        if (method === 'GET') {
+          sendJson(res, 200, await sharedEnv.list());
+          return;
+        }
+        if (method === 'POST') {
+          const parsed = CreateSharedEnvSchema.parse(await readJsonBody(req));
+          sendJson(res, 201, await sharedEnv.create(parsed));
+          return;
+        }
+      }
+      const sharedEnvMatch = pathname.match(/^\/api\/vault\/env\/([^/]+)$/);
+      if (sharedEnvMatch) {
+        const envId = decodeURIComponent(sharedEnvMatch[1]);
+        if (method === 'PATCH') {
+          const parsed = UpdateSharedEnvSchema.parse(await readJsonBody(req));
+          sendJson(res, 200, await sharedEnv.update(envId, parsed));
+          return;
+        }
+        if (method === 'DELETE') {
+          const deleted = await sharedEnv.delete(envId);
+          sendJson(res, deleted ? 200 : 404, { deleted });
+          return;
+        }
       }
 
       // HTTPS Tunnel Endpoints (localhost only)
@@ -1354,6 +1413,7 @@ ${body}
         rmSync(oauthTokensFile, { force: true });
         rmSync(oauthClientsFile, { force: true });
         rmSync(customHttpsFile, { force: true });
+        await sharedEnv.purgeAll();
         rmSync(join(dataDir, 'vault.enc'), { force: true });
         rmSync(join(dataDir, 'profiles'), { recursive: true, force: true });
         store.resetAll();
@@ -1366,6 +1426,7 @@ ${body}
         tunnel.stop();
         uninstallBackgroundService();
         oauthTokens.clear();
+        await sharedEnv.purgeAll();
         rmSync(join(homedir(), '.local', 'bin', 'isomer'), { force: true });
         for (const entry of [
           'mcp-oauth-tokens.json',
@@ -1469,7 +1530,11 @@ ${body}
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const status =
-        err instanceof HttpError ? err.status : err instanceof ResourceLimitError ? 409 : 400;
+        err instanceof HttpError || err instanceof SharedEnvError
+          ? err.status
+          : err instanceof ResourceLimitError
+            ? 409
+            : 400;
       if (res.headersSent) {
         res.destroy();
         return;

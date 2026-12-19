@@ -10,6 +10,7 @@ import { runVmBridgeStdio } from './bridge/server.js';
 import {
   createOrchestratorMcpServer,
   createRemoteOrchestratorBackend,
+  FALLBACK_ORCHESTRATOR_INSTRUCTIONS,
 } from './mcp/orchestrator.js';
 import { startDaemonServer } from './server/app.js';
 
@@ -73,11 +74,14 @@ async function main(): Promise<void> {
   if (subcommand === 'bridge') {
     const sandbox = getFlagValue(args, '--sandbox');
     const workspace = getFlagValue(args, '--workspace');
+    const envFile = getFlagValue(args, '--env-file');
     if (!sandbox || !workspace) {
-      console.error('Usage: isomer bridge --sandbox <name> --workspace <path>');
+      console.error(
+        'Usage: isomer bridge --sandbox <name> --workspace <path> [--env-file <path-in-sandbox>]',
+      );
       process.exit(1);
     }
-    await runVmBridgeStdio(sandbox, workspace);
+    await runVmBridgeStdio(sandbox, workspace, { envFile: envFile ?? null });
     return;
   }
 
@@ -90,7 +94,13 @@ async function main(): Promise<void> {
     }
     await ensureDaemonRunning();
     const backend = createRemoteOrchestratorBackend(DAEMON_URL);
-    const server = createOrchestratorMcpServer(backend);
+    // Inject the live briefing (agent profiles, worker tools, limits, shared
+    // variable names) into the client's context via MCP server instructions.
+    const instructions = await backend
+      .getContext()
+      .then((ctx) => ctx.instructions)
+      .catch(() => FALLBACK_ORCHESTRATOR_INSTRUCTIONS);
+    const server = createOrchestratorMcpServer(backend, { instructions });
     const transport = new StdioServerTransport();
     await server.connect(transport);
     return;

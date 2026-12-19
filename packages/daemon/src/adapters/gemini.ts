@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  buildBridgeArgs,
   buildWorkerEnv,
   buildWorkerPrompt,
   type AdapterContext,
@@ -45,14 +46,7 @@ export class GeminiAdapter implements CliAdapter {
       mcpServers: {
         vm_bridge: {
           command: ctx.nodeBin,
-          args: [
-            ctx.bridgeEntryScript,
-            'bridge',
-            '--sandbox',
-            ctx.sandboxName,
-            '--workspace',
-            ctx.workspaceRoot,
-          ],
+          args: buildBridgeArgs(ctx),
           trust: true,
         },
       },
@@ -66,6 +60,7 @@ export class GeminiAdapter implements CliAdapter {
       ctx.prompt,
       ctx.sandboxName,
       ctx.workspaceRoot,
+      ctx.sharedEnvNames,
     );
 
     const args: string[] = [

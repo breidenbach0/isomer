@@ -93,6 +93,7 @@ export const UpdateSettingsSchema = z.object({
   default_create_worktree: z.boolean().optional(),
   default_auto_cleanup: z.boolean().optional(),
   vm_idle_ttl_sec: z.number().int().min(60).max(86400).optional(),
+  orchestrator_instructions: z.string().max(8000).optional(),
 });
 
 export const DEFAULT_DAEMON_PORT = 4317;
@@ -133,4 +134,95 @@ export const SandboxNetworkOverrideSchema = NetworkRuleSchema.extend({
 export const NetworkPolicySchema = z.object({
   global: NetworkRuleSchema,
   overrides: z.array(SandboxNetworkOverrideSchema).max(200),
+});
+
+/**
+ * Names the runtime controls itself, or that change how a shell, loader or
+ * interpreter behaves. A shared variable must never override them.
+ */
+const RESERVED_ENV_NAMES = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'PWD',
+  'OLDPWD',
+  'TMPDIR',
+  'IFS',
+  'ENV',
+  'BASH_ENV',
+  'PS4',
+  'PROMPT_COMMAND',
+  'SHELLOPTS',
+  'BASHOPTS',
+  'NODE_OPTIONS',
+  'PYTHONSTARTUP',
+  'PERL5OPT',
+  'RUBYOPT',
+  'CLAUDE_CONFIG_DIR',
+  'CODEX_HOME',
+  'GEMINI_CLI_HOME',
+  // Provider credentials belong to profiles, not to the shared vault.
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+]);
+const RESERVED_ENV_PREFIXES = ['LD_', 'DYLD_', 'VM_SWARM_', 'ISOMER_', 'BASH_FUNC_'];
+
+export function isReservedEnvName(name: string): boolean {
+  const upper = name.toUpperCase();
+  return (
+    RESERVED_ENV_NAMES.has(upper) || RESERVED_ENV_PREFIXES.some((p) => upper.startsWith(p))
+  );
+}
+
+export const SharedEnvNameSchema = z
+  .string()
+  .trim()
+  .min(1, 'name is required')
+  .max(128)
+  .regex(
+    /^[A-Za-z_][A-Za-z0-9_]*$/,
+    'name may contain only letters, digits and underscores, and must not start with a digit',
+  )
+  .refine((name) => !isReservedEnvName(name), {
+    message: 'name is reserved by the Isomer runtime and cannot be overridden',
+  });
+
+// NUL cannot be passed through a process environment.
+const SharedEnvValueSchema = z
+  .string()
+  .max(32_768)
+  .refine((v) => !v.includes('\0'), { message: 'value must not contain NUL bytes' });
+
+export const SharedEnvScopeSchema = z.enum(['global', 'project']);
+export const SharedEnvTargetSchema = z.enum(['sandbox', 'worker', 'both']);
+
+export const CreateSharedEnvSchema = z
+  .object({
+    name: SharedEnvNameSchema,
+    value: SharedEnvValueSchema,
+    scope: SharedEnvScopeSchema.optional().default('global'),
+    project_path: z.string().trim().min(1).max(4096).nullable().optional(),
+    description: z.string().trim().max(500).optional().default(''),
+    secret: z.boolean().optional().default(true),
+    target: SharedEnvTargetSchema.optional().default('sandbox'),
+  })
+  .superRefine((val, ctx) => {
+    if (val.scope === 'project' && !val.project_path) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['project_path'],
+        message: 'project_path is required when scope is "project"',
+      });
+    }
+  });
+
+export const UpdateSharedEnvSchema = z.object({
+  value: SharedEnvValueSchema.optional(),
+  description: z.string().trim().max(500).optional(),
+  secret: z.boolean().optional(),
+  target: SharedEnvTargetSchema.optional(),
 });

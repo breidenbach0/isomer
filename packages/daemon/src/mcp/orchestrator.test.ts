@@ -7,8 +7,18 @@ import {
   type OrchestratorBackend,
 } from './orchestrator.js';
 
+const FAKE_CAPABILITIES = {
+  generated_at: '2026-12-19T00:00:00.000Z',
+  profiles: [{ id: 'prof_1', name: 'Codex Pro', provider: 'codex', ready: true }],
+  shared_env: [{ name: 'DATABASE_URL', scope: 'global', target: 'sandbox', secret: true }],
+};
+
 function makeFakeBackend(): OrchestratorBackend {
   return {
+    getContext: async () => ({
+      capabilities: FAKE_CAPABILITIES as never,
+      instructions: '# Live briefing\nDelegate to prof_1. Shared: DATABASE_URL',
+    }),
     listProfiles: async () => [{ id: 'prof_1', name: 'Codex Pro', provider: 'codex' }],
     delegateTask: async (input) => ({ id: 'task_abc', status: 'completed', ...input }),
     getTaskStatus: async (taskId) => ({ task: { id: taskId, status: 'running' } }),
@@ -48,6 +58,45 @@ describe('Orchestrator MCP server', () => {
     await server.close();
   });
 
+  it('injects the orchestrator briefing at initialize and serves it live on demand', async () => {
+    const backend = makeFakeBackend();
+    const { instructions } = await backend.getContext();
+    const server = createOrchestratorMcpServer(backend, { instructions });
+    const client = new Client({ name: 'test-client', version: '0.1.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    expect(client.getInstructions()).toContain('Delegate to prof_1');
+
+    const caps = await client.callTool({ name: 'get_capabilities', arguments: {} });
+    const capsContent = caps.content as Array<{ text: string }>;
+    expect(JSON.parse(capsContent[0].text)).toEqual(FAKE_CAPABILITIES);
+
+    const prompts = await client.listPrompts();
+    expect(prompts.prompts.map((p) => p.name)).toContain('orchestrate');
+    const prompt = await client.getPrompt({
+      name: 'orchestrate',
+      arguments: { goal: 'Add dark mode', repo_path: '/Users/dev/app' },
+    });
+    const text = (prompt.messages[0].content as { text: string }).text;
+    expect(text).toContain('# Live briefing');
+    expect(text).toContain('Goal: Add dark mode');
+    expect(text).toContain('Repository: /Users/dev/app');
+
+    await client.close();
+    await server.close();
+  });
+
+  it('falls back to static instructions pointing at get_capabilities', async () => {
+    const server = createOrchestratorMcpServer(makeFakeBackend());
+    const client = new Client({ name: 'test-client', version: '0.1.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    expect(client.getInstructions()).toContain('get_capabilities');
+    await client.close();
+    await server.close();
+  });
+
   it('rejects recursive calls when invoked from a worker context', async () => {
     const server = createOrchestratorMcpServer(makeFakeBackend(), {
       isWorkerContext: true,
@@ -61,6 +110,8 @@ describe('Orchestrator MCP server', () => {
     expect(res.isError).toBe(true);
     const content = res.content as Array<{ text: string }>;
     expect(content[0].text).toMatch(/Recursive isomer delegation is forbidden/i);
+    const caps = await client.callTool({ name: 'get_capabilities', arguments: {} });
+    expect(caps.isError).toBe(true);
 
     await client.close();
     await server.close();

@@ -119,6 +119,16 @@ export function taskWorktreePathInVm(taskId: string): string {
   return `/tmp/isomer-tasks/${safeId}`;
 }
 
+/** Directory (mode 0700) holding per-task shared-variable env files inside a sandbox. */
+export const SANDBOX_ENV_DIR = '/tmp/isomer-env';
+export const SANDBOX_ENV_FILE_RE = /^\/tmp\/isomer-env\/[A-Za-z0-9_-]+\.env$/;
+
+/** Env file with a task's shared vault variables, outside every repository worktree. */
+export function taskEnvFilePathInVm(taskId: string): string {
+  const safeId = taskId.replace(/[^a-zA-Z0-9_-]+/g, '_');
+  return `${SANDBOX_ENV_DIR}/${safeId}.env`;
+}
+
 export function parseUnifiedDiffFiles(diffText: string): TaskFileEntry[] {
   if (!diffText || !diffText.trim()) return [];
   const sections = diffText.split(/(?=^diff --git )/m).filter((s) => s.trim());
@@ -725,6 +735,32 @@ export class SbxManager {
         `Failed to apply uncommitted patch in sandbox "${sandboxName}": ${res.stderr || res.stdout}`,
       );
     }
+  }
+
+  /**
+   * Writes a task's shared-variable env script into the sandbox. The script
+   * travels on stdin, so values never appear in a process argument list, and
+   * the file is readable only by the sandbox user (umask 077, dir 0700).
+   */
+  async writeSandboxEnvFile(sandboxName: string, envFile: string, script: string): Promise<void> {
+    if (!SANDBOX_ENV_FILE_RE.test(envFile)) {
+      throw new Error(`Refusing unexpected sandbox env file path: ${envFile}`);
+    }
+    const res = await this.execInSandbox(
+      sandboxName,
+      `umask 077 && mkdir -p ${SANDBOX_ENV_DIR} && chmod 700 ${SANDBOX_ENV_DIR} && cat > '${envFile}'`,
+      { stdin: script, timeoutMs: 20_000 },
+    );
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `Failed to inject shared environment variables into sandbox "${sandboxName}": ${(res.stderr || res.stdout).trim()}`,
+      );
+    }
+  }
+
+  async removeSandboxEnvFile(sandboxName: string, envFile: string): Promise<void> {
+    if (!SANDBOX_ENV_FILE_RE.test(envFile)) return;
+    await this.execInSandbox(sandboxName, `rm -f '${envFile}'`, { timeoutMs: 10_000 });
   }
 
   async execInSandbox(

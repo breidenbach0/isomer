@@ -10,6 +10,8 @@ import {
   type DaemonSettings,
   type NetworkPolicy,
   type Profile,
+  type SharedEnvScope,
+  type SharedEnvTarget,
   type TaskLogEvent,
   type TaskRecord,
   type TaskStatus,
@@ -42,6 +44,19 @@ export interface UpdateTaskPatch {
   error?: string | null;
   started_at?: string | null;
   finished_at?: string | null;
+}
+
+/** Metadata of a shared vault variable. The value itself lives in the SecretVault. */
+export interface SharedEnvRecord {
+  id: string;
+  name: string;
+  scope: SharedEnvScope;
+  project_path: string | null;
+  description: string;
+  secret: boolean;
+  target: SharedEnvTarget;
+  created_at: string;
+  updated_at: string;
 }
 
 export class StateStore {
@@ -128,6 +143,21 @@ export class StateStore {
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS shared_env (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        scope TEXT NOT NULL CHECK (scope IN ('global', 'project')),
+        -- '' for global entries so the unique index treats them as one scope
+        project_path TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        secret INTEGER NOT NULL DEFAULT 1,
+        target TEXT NOT NULL DEFAULT 'sandbox' CHECK (target IN ('sandbox', 'worker', 'both')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_shared_env_scope_name
+        ON shared_env(scope, project_path, name);
     `);
   }
 
@@ -529,9 +559,103 @@ export class StateStore {
     return this.getNetworkPolicy();
   }
 
+  private rowToSharedEnv(row: Record<string, unknown>): SharedEnvRecord {
+    const projectPath = String(row.project_path ?? '');
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      scope: row.scope as SharedEnvScope,
+      project_path: projectPath === '' ? null : projectPath,
+      description: String(row.description ?? ''),
+      secret: Boolean(row.secret),
+      target: row.target as SharedEnvTarget,
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  listSharedEnv(): SharedEnvRecord[] {
+    const rows = this.stmt(
+      "SELECT * FROM shared_env ORDER BY scope ASC, project_path ASC, name ASC",
+    ).all() as Record<string, unknown>[];
+    return rows.map((r) => this.rowToSharedEnv(r));
+  }
+
+  getSharedEnv(id: string): SharedEnvRecord | null {
+    const row = this.stmt('SELECT * FROM shared_env WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.rowToSharedEnv(row) : null;
+  }
+
+  findSharedEnv(
+    name: string,
+    scope: SharedEnvScope,
+    projectPath: string | null,
+  ): SharedEnvRecord | null {
+    const row = this.stmt(
+      'SELECT * FROM shared_env WHERE scope = ? AND project_path = ? AND name = ?',
+    ).get(scope, scope === 'project' ? (projectPath ?? '') : '', name) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.rowToSharedEnv(row) : null;
+  }
+
+  createSharedEnv(input: {
+    id?: string;
+    name: string;
+    scope: SharedEnvScope;
+    project_path: string | null;
+    description: string;
+    secret: boolean;
+    target: SharedEnvTarget;
+  }): SharedEnvRecord {
+    const id = input.id ?? `env_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = new Date().toISOString();
+    this.stmt(
+      `INSERT INTO shared_env (
+         id, name, scope, project_path, description, secret, target, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      input.name,
+      input.scope,
+      input.scope === 'project' ? (input.project_path ?? '') : '',
+      input.description,
+      input.secret ? 1 : 0,
+      input.target,
+      now,
+      now,
+    );
+    return this.getSharedEnv(id)!;
+  }
+
+  updateSharedEnv(
+    id: string,
+    patch: { description?: string; secret?: boolean; target?: SharedEnvTarget },
+  ): SharedEnvRecord | null {
+    const existing = this.getSharedEnv(id);
+    if (!existing) return null;
+    this.stmt(
+      'UPDATE shared_env SET description = ?, secret = ?, target = ?, updated_at = ? WHERE id = ?',
+    ).run(
+      patch.description ?? existing.description,
+      (patch.secret ?? existing.secret) ? 1 : 0,
+      patch.target ?? existing.target,
+      new Date().toISOString(),
+      id,
+    );
+    return this.getSharedEnv(id);
+  }
+
+  deleteSharedEnv(id: string): boolean {
+    const res = this.stmt('DELETE FROM shared_env WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
   resetAll(): void {
     this.db.exec(
-      'BEGIN IMMEDIATE; DELETE FROM task_logs; DELETE FROM tasks; DELETE FROM profiles; DELETE FROM settings; COMMIT;',
+      'BEGIN IMMEDIATE; DELETE FROM task_logs; DELETE FROM tasks; DELETE FROM profiles; DELETE FROM settings; DELETE FROM shared_env; COMMIT;',
     );
   }
 
