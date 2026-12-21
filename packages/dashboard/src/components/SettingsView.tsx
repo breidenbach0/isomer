@@ -135,7 +135,11 @@ export function SettingsView({
 
         <section className="space-y-4">
           {section === 'mcp' ? (
-            <ConnectView snippets={snippets} onRefreshSnippets={onRefresh} />
+            <ConnectView
+              snippets={snippets}
+              onRefreshSnippets={onRefresh}
+              onOpenOrchestrator={() => onSelectSection('orchestrator')}
+            />
           ) : null}
         </section>
       </div>

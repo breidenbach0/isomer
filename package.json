@@ -11,7 +11,11 @@
     "test": "npm test --workspace=@vm-swarm/shared && npm test --workspace=@vm-swarm/daemon",
     "dev:daemon": "npm run dev --workspace=@vm-swarm/daemon",
     "dev:dashboard": "npm run dev --workspace=@vm-swarm/dashboard",
-    "start": "node packages/daemon/dist/cli.js start"
+    "start": "node packages/daemon/dist/cli.js start",
+    "stop": "node packages/daemon/dist/cli.js stop",
+    "restart": "node packages/daemon/dist/cli.js restart",
+    "status": "node packages/daemon/dist/cli.js status",
+    "update": "git pull --ff-only && npm install && npm run build && node packages/daemon/dist/cli.js restart"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

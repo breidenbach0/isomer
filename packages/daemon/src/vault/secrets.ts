@@ -5,7 +5,15 @@ import {
   scryptSync,
 } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -136,8 +144,22 @@ export class EncryptedFileVault implements SecretVault {
     if (this.cachedKey && existsSync(this.keyPath)) return this.cachedKey;
     mkdirSync(dirname(this.vaultFilePath), { recursive: true });
     if (!existsSync(this.keyPath)) {
-      const raw = randomBytes(32);
-      writeFileSync(this.keyPath, raw.toString('hex'), { mode: 0o600 });
+      // Fail closed: a new key could never open the values already stored, and
+      // the next write would replace them. Stop instead, so the user can
+      // restore the key file.
+      if (existsSync(this.vaultFilePath)) {
+        this.cachedKey = null;
+        throw new Error(
+          `The vault key ${this.keyPath} is missing, so ${this.vaultFilePath} cannot be opened. ` +
+            'Isomer will not create a new key for an existing vault. Restore the key file, or delete the vault file to start over.',
+        );
+      }
+      try {
+        // 'wx': never replace a key another process created in the meantime.
+        writeFileSync(this.keyPath, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
       chmodSync(this.keyPath, 0o600);
     }
     const seed = readFileSync(this.keyPath, 'utf8').trim();
@@ -147,21 +169,29 @@ export class EncryptedFileVault implements SecretVault {
 
   private readMap(): Record<string, string> {
     if (!existsSync(this.vaultFilePath)) return {};
-    const envelope = JSON.parse(
-      readFileSync(this.vaultFilePath, 'utf8'),
-    ) as EncryptedEnvelope;
     const key = this.getKey();
-    const decipher = createDecipheriv(
-      'aes-256-gcm',
-      key,
-      Buffer.from(envelope.iv, 'base64'),
-    );
-    decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
-    const decrypted = Buffer.concat([
-      decipher.update(Buffer.from(envelope.ciphertext, 'base64')),
-      decipher.final(),
-    ]);
-    return JSON.parse(decrypted.toString('utf8')) as Record<string, string>;
+    try {
+      const envelope = JSON.parse(
+        readFileSync(this.vaultFilePath, 'utf8'),
+      ) as EncryptedEnvelope;
+      const decipher = createDecipheriv(
+        'aes-256-gcm',
+        key,
+        Buffer.from(envelope.iv, 'base64'),
+      );
+      decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
+      const decrypted = Buffer.concat([
+        decipher.update(Buffer.from(envelope.ciphertext, 'base64')),
+        decipher.final(),
+      ]);
+      return JSON.parse(decrypted.toString('utf8')) as Record<string, string>;
+    } catch {
+      // Wrong key or a damaged file. Every write reads first, so this also
+      // stops writes: the vault is never overwritten with a fresh one.
+      throw new Error(
+        `${this.vaultFilePath} could not be decrypted with ${this.keyPath} (wrong key or damaged file). Nothing was changed.`,
+      );
+    }
   }
 
   private writeMap(map: Record<string, string>): void {
@@ -179,7 +209,16 @@ export class EncryptedFileVault implements SecretVault {
       tag: cipher.getAuthTag().toString('base64'),
       ciphertext: encrypted.toString('base64'),
     };
-    writeFileSync(this.vaultFilePath, JSON.stringify(envelope), { mode: 0o600 });
+    // Write a temporary file and rename it over the vault, so a crash mid-write
+    // can never leave a truncated vault behind.
+    const tmp = `${this.vaultFilePath}.${randomBytes(6).toString('hex')}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(envelope), { mode: 0o600, flag: 'wx' });
+      renameSync(tmp, this.vaultFilePath);
+    } catch (err) {
+      rmSync(tmp, { force: true });
+      throw err;
+    }
     chmodSync(this.vaultFilePath, 0o600);
   }
 

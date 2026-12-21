@@ -12,6 +12,8 @@ import {
   type Profile,
   type SharedEnvScope,
   type SharedEnvTarget,
+  type SharedEnvUsageEntry,
+  type SharedEnvUsageEvent,
   type TaskLogEvent,
   type TaskRecord,
   type TaskStatus,
@@ -58,6 +60,9 @@ export interface SharedEnvRecord {
   created_at: string;
   updated_at: string;
 }
+
+/** Usage events kept per shared variable; older ones are pruned. */
+export const SHARED_ENV_USAGE_KEEP = 200;
 
 export class StateStore {
   private readonly db: DatabaseSync;
@@ -158,6 +163,18 @@ export class StateStore {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_shared_env_scope_name
         ON shared_env(scope, project_path, name);
+
+      -- Usage log of shared variables: injections, exposures in agent output
+      -- and changes. Never holds a value.
+      CREATE TABLE IF NOT EXISTS shared_env_usage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        env_id TEXT NOT NULL,
+        task_id TEXT,
+        event TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_shared_env_usage_env ON shared_env_usage(env_id, id);
     `);
   }
 
@@ -650,12 +667,82 @@ export class StateStore {
 
   deleteSharedEnv(id: string): boolean {
     const res = this.stmt('DELETE FROM shared_env WHERE id = ?').run(id);
+    this.stmt('DELETE FROM shared_env_usage WHERE env_id = ?').run(id);
     return Number(res.changes) > 0;
+  }
+
+  /** Appends usage events and keeps the newest SHARED_ENV_USAGE_KEEP per variable. */
+  recordSharedEnvUsage(
+    events: Array<{
+      env_id: string;
+      task_id?: string | null;
+      event: SharedEnvUsageEvent;
+      detail?: string;
+    }>,
+  ): void {
+    if (events.length === 0) return;
+    const now = new Date().toISOString();
+    const insert = this.stmt(
+      'INSERT INTO shared_env_usage (env_id, task_id, event, detail, created_at) VALUES (?, ?, ?, ?, ?)',
+    );
+    const prune = this.stmt(
+      `DELETE FROM shared_env_usage WHERE env_id = ? AND id NOT IN (
+         SELECT id FROM shared_env_usage WHERE env_id = ? ORDER BY id DESC LIMIT ?
+       )`,
+    );
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const e of events) {
+        insert.run(e.env_id, e.task_id ?? null, e.event, (e.detail ?? '').slice(0, 500), now);
+      }
+      for (const envId of new Set(events.map((e) => e.env_id))) {
+        prune.run(envId, envId, SHARED_ENV_USAGE_KEEP);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  listSharedEnvUsage(envId: string, limit = 100): SharedEnvUsageEntry[] {
+    const rows = this.stmt(
+      'SELECT * FROM shared_env_usage WHERE env_id = ? ORDER BY id DESC LIMIT ?',
+    ).all(envId, Math.max(1, Math.min(limit, SHARED_ENV_USAGE_KEEP))) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map((r) => ({
+      id: Number(r.id),
+      env_id: String(r.env_id),
+      task_id: r.task_id === null ? null : String(r.task_id),
+      event: r.event as SharedEnvUsageEvent,
+      detail: String(r.detail ?? ''),
+      created_at: String(r.created_at),
+    }));
+  }
+
+  /** Last injection and last exposure per variable, for the vault list. */
+  sharedEnvUsageSummary(): Map<string, { last_used_at: string | null; last_exposed_at: string | null }> {
+    const rows = this.stmt(
+      `SELECT env_id,
+              MAX(CASE WHEN event = 'injected' THEN created_at END) AS last_used_at,
+              MAX(CASE WHEN event IN ('redacted', 'withheld') THEN created_at END) AS last_exposed_at
+         FROM shared_env_usage GROUP BY env_id`,
+    ).all() as Record<string, unknown>[];
+    const map = new Map<string, { last_used_at: string | null; last_exposed_at: string | null }>();
+    for (const r of rows) {
+      map.set(String(r.env_id), {
+        last_used_at: r.last_used_at == null ? null : String(r.last_used_at),
+        last_exposed_at: r.last_exposed_at == null ? null : String(r.last_exposed_at),
+      });
+    }
+    return map;
   }
 
   resetAll(): void {
     this.db.exec(
-      'BEGIN IMMEDIATE; DELETE FROM task_logs; DELETE FROM tasks; DELETE FROM profiles; DELETE FROM settings; DELETE FROM shared_env; COMMIT;',
+      'BEGIN IMMEDIATE; DELETE FROM task_logs; DELETE FROM tasks; DELETE FROM profiles; DELETE FROM settings; DELETE FROM shared_env; DELETE FROM shared_env_usage; COMMIT;',
     );
   }
 

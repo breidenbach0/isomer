@@ -27,19 +27,128 @@ export const VM_BRIDGE_TOOLS = {
 
 export type VmBridgeToolName = keyof typeof VM_BRIDGE_TOOLS;
 
-/** The orchestrator-facing tools of the `isomer` MCP server. */
+/**
+ * The orchestrator-facing tools of the `isomer` MCP server. The server takes
+ * its tool and parameter descriptions from here, and a test checks that its
+ * real input schemas match ORCHESTRATOR_TOOL_PARAMS.
+ */
 export const ORCHESTRATOR_TOOLS = {
   get_capabilities:
-    'Live JSON of everything below: agent profiles, worker tools, sandbox limits, network rules and shared variable names. Call it again whenever profiles or settings may have changed.',
+    'Live JSON of the agent profiles, worker tools, sandbox limits, network rules and shared variable names. Call it again whenever profiles or settings may have changed.',
   list_profiles: 'List agent profiles (subscriptions and API keys) you can delegate to.',
   delegate_task:
-    'Start a coding task on a profile in the isolated project sandbox. Pass async=true to fan out; the result lands on host branch agent/<task-id>.',
+    'Start a coding task on a profile in the isolated project sandbox (container or MicroVM). Pass async=true to fan out; the result lands on host branch agent/<task-id> without touching the active checkout.',
   get_task_status: 'Status of a task plus its most recent log lines.',
   get_task_result: 'Summary, commits, diff stat and patch of a finished task.',
   cancel_task: 'Stop a queued or running task.',
   create_worktree: 'Check a finished task branch out into a host git worktree for inspection.',
   cleanup_task: 'Remove the retained sandbox worktree and/or host worktree of a task.',
 } as const;
+
+export type OrchestratorToolName = keyof typeof ORCHESTRATOR_TOOLS;
+
+export interface OrchestratorToolParam {
+  name: string;
+  type: 'string' | 'boolean' | 'integer';
+  required: boolean;
+  description: string;
+}
+
+const TASK_ID_PARAM: OrchestratorToolParam = {
+  name: 'task_id',
+  type: 'string',
+  required: true,
+  description: 'Task id returned by delegate_task (task_…).',
+};
+
+export const ORCHESTRATOR_TOOL_PARAMS: Record<OrchestratorToolName, OrchestratorToolParam[]> = {
+  get_capabilities: [],
+  list_profiles: [],
+  delegate_task: [
+    {
+      name: 'profile_id',
+      type: 'string',
+      required: true,
+      description: 'Agent profile to run the task (from list_profiles).',
+    },
+    {
+      name: 'repo_path',
+      type: 'string',
+      required: true,
+      description: 'Absolute path of the git repository on the host.',
+    },
+    {
+      name: 'prompt',
+      type: 'string',
+      required: true,
+      description: 'Self-contained task for the worker: goal, files, constraints, verification commands.',
+    },
+    {
+      name: 'base_ref',
+      type: 'string',
+      required: false,
+      description: 'Branch or commit to start from (default: current HEAD).',
+    },
+    {
+      name: 'create_worktree',
+      type: 'boolean',
+      required: false,
+      description: 'Also check the result branch out into a host worktree.',
+    },
+    {
+      name: 'include_uncommitted',
+      type: 'boolean',
+      required: false,
+      description: 'Apply uncommitted host changes in the sandbox before starting.',
+    },
+    {
+      name: 'auto_cleanup',
+      type: 'boolean',
+      required: false,
+      description: 'Remove the sandbox worktree when the task finishes.',
+    },
+    {
+      name: 'timeout_sec',
+      type: 'integer',
+      required: false,
+      description: 'Time limit in seconds (10–7200).',
+    },
+    {
+      name: 'async',
+      type: 'boolean',
+      required: false,
+      description: 'Return immediately with the queued task instead of waiting for it.',
+    },
+  ],
+  get_task_status: [TASK_ID_PARAM],
+  get_task_result: [TASK_ID_PARAM],
+  cancel_task: [TASK_ID_PARAM],
+  create_worktree: [TASK_ID_PARAM],
+  cleanup_task: [TASK_ID_PARAM],
+};
+
+/** MCP prompts of the `isomer` server (slash commands in clients such as Claude Code). */
+export const ORCHESTRATOR_PROMPTS = {
+  orchestrate: {
+    description:
+      'Plan and run a goal across the connected agent profiles, with the live Isomer briefing (profiles, worker tools, limits, shared variables) included.',
+    args: [
+      { name: 'goal', required: true, description: 'What should be achieved.' },
+      {
+        name: 'repo_path',
+        required: false,
+        description: 'Absolute path of the repository to work on.',
+      },
+    ],
+  },
+} as const;
+
+export function orchestratorParamDescription(
+  tool: OrchestratorToolName,
+  param: string,
+): string {
+  return ORCHESTRATOR_TOOL_PARAMS[tool].find((p) => p.name === param)?.description ?? '';
+}
 
 export const PROVIDER_CLI_LABELS: Record<ProviderId, string> = {
   claude: 'Claude Code CLI',
@@ -219,11 +328,11 @@ export function renderOrchestratorInstructions(caps: OrchestratorCapabilities): 
   lines.push('', '## Shared environment variables (Isomer vault)');
   if (caps.shared_env.length === 0) {
     lines.push(
-      'None configured. If a task needs credentials or service URLs, ask the user to add them in Isomer → Settings → Vault. Never put secret values into task prompts.',
+      'None configured. If a task needs credentials or service URLs, ask the user to add them in Isomer → Settings → Vault. Never ask for secret values in the chat and never put them into task prompts.',
     );
   } else {
     lines.push(
-      'Isomer injects these automatically; you never see the values and you do not need to pass them. Tell workers to use them by name (e.g. `$NAME`) and never to print, log or commit their values.',
+      'Isomer injects these automatically; you never see the values and you do not need to pass them. Tell workers to use them by name (e.g. `$NAME`) and never to print, log or commit their values. Tool output that contains a secret value reaches workers as `[redacted:NAME]`, and a file that contains one is withheld; that is expected, not an error.',
     );
     const global = caps.shared_env.filter((e) => e.scope === 'global');
     const byProject = new Map<string, OrchestratorSharedEnvEntry[]>();
@@ -265,7 +374,7 @@ export function renderOrchestratorInstructions(caps: OrchestratorCapabilities): 
     '4. Poll `get_task_status` at a calm pace (not in a tight loop). Read `get_task_result` for every finished task and review the diff before you report success.',
     '5. Integrate by merging or cherry-picking `agent/<task-id>` branches yourself, or ask the user. Then `cleanup_task` tasks you no longer need.',
     '6. On "Resource limit exceeded", wait for running tasks or clean up finished ones; do not retry in a loop. On a failed task, read its logs, fix the prompt, and delegate again.',
-    '7. Never paste secrets into prompts, and never ask workers to reveal vault values.',
+    '7. Never ask the user to paste passwords, API keys or tokens into the chat, and never put them into prompts. If a task needs a credential that is missing, name the variable and ask the user to add it in Isomer → Settings → Vault, then delegate again. Never ask workers to reveal vault values.',
   );
 
   const custom = caps.custom_instructions.trim();

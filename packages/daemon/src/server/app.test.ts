@@ -360,6 +360,35 @@ describe('shared environment vault API', () => {
     expect(snippets.orchestrator_system_prompt).toContain('`PAYMENTS_KEY`');
   });
 
+  it('serves a usage log per variable, without values, and only locally', async () => {
+    const listed = JSON.parse((await call('GET', '/api/vault/env')).body) as Array<{
+      id: string;
+      name: string;
+      last_used_at: string | null;
+      unreadable: boolean;
+    }>;
+    const entry = listed.find((e) => e.name === 'PAYMENTS_KEY')!;
+    expect(entry).toMatchObject({ last_used_at: null, unreadable: false });
+
+    const usage = await call('GET', `/api/vault/env/${entry.id}/usage`);
+    expect(usage.status).toBe(200);
+    const { entries } = JSON.parse(usage.body) as { entries: Array<{ event: string }> };
+    expect(entries.map((e) => e.event)).toEqual(['created']);
+    expect(usage.body).not.toContain(SECRET);
+
+    expect((await call('GET', '/api/vault/env/env_missing/usage')).status).toBe(404);
+    expect(
+      (await call('GET', `/api/vault/env/${entry.id}/usage`, { headers: VIA_TUNNEL })).status,
+    ).toBe(403);
+    expect(
+      (
+        await call('GET', `/api/vault/env/${entry.id}/usage`, {
+          headers: { 'x-vm-swarm-worker': '1' },
+        })
+      ).status,
+    ).toBe(403);
+  });
+
   it('deletes entries', async () => {
     const listed = JSON.parse((await call('GET', '/api/vault/env')).body) as Array<{ id: string }>;
     for (const entry of listed) {

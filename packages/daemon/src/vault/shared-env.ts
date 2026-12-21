@@ -4,17 +4,16 @@ import {
   isReservedEnvName,
   type CreateSharedEnvInput,
   type OrchestratorSharedEnvEntry,
+  type SharedEnvTarget,
+  type SharedEnvUsageEntry,
   type SharedEnvVar,
   type UpdateSharedEnvInput,
 } from '@vm-swarm/shared';
 import type { SharedEnvRecord, StateStore } from '../db/store.js';
+import { createSecretScrubber, type RedactionHit } from './redact.js';
 import type { SecretVault } from './secrets.js';
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-/** Shorter secret values are not redacted: they would garble ordinary log text. */
-const MIN_REDACT_LENGTH = 4;
-/** Each line of a multi-line secret (PEM keys, JSON) is redacted on its own. */
-const MIN_REDACT_LINE_LENGTH = 8;
 
 export class SharedEnvError extends Error {
   constructor(
@@ -35,6 +34,17 @@ export interface ResolvedSharedEnv {
   secrets: Array<{ name: string; value: string }>;
   /** Names whose value is missing from the vault (e.g. after a keychain reset). */
   missing: string[];
+  /** Names the vault could not open (e.g. its key is missing); they are skipped. */
+  unreadable: string[];
+  /** The variables that have a value, for the usage log. */
+  entries: Array<{ id: string; name: string; target: SharedEnvTarget; secret: boolean }>;
+}
+
+/** Where a task actually received a variable, for the usage log. */
+export interface SharedEnvInjection {
+  id: string;
+  sandbox: boolean;
+  worker: boolean;
 }
 
 /** Canonical form of a project path so `/repo`, `/repo/` and symlinks compare equal. */
@@ -69,34 +79,24 @@ export function buildSandboxEnvScript(vars: Record<string, string>): string {
   return lines.length > 0 ? `${lines.join('\n')}\n` : '';
 }
 
-/** Replaces every secret value in a text with `[redacted:NAME]`. */
+/**
+ * Replaces every secret value in a text with `[redacted:NAME]`, also when it
+ * appears JSON-escaped, URL- or form-encoded, or base64-encoded on its own.
+ */
 export function createSecretRedactor(
   secrets: Array<{ name: string; value: string }>,
 ): (text: string) => string {
-  const needles: Array<{ name: string; value: string }> = [];
-  for (const secret of secrets) {
-    if (secret.value.length >= MIN_REDACT_LENGTH) needles.push(secret);
-    if (/\r?\n/.test(secret.value)) {
-      for (const line of secret.value.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (trimmed.length >= MIN_REDACT_LINE_LENGTH) {
-          needles.push({ name: secret.name, value: trimmed });
-        }
-      }
-    }
-  }
-  if (needles.length === 0) return (text) => text;
-  // Longest first, so a secret that contains another is replaced whole.
-  needles.sort((a, b) => b.value.length - a.value.length);
-  return (text) => {
-    let out = text;
-    for (const needle of needles) {
-      if (out.includes(needle.value)) {
-        out = out.split(needle.value).join(`[redacted:${needle.name}]`);
-      }
-    }
-    return out;
-  };
+  return createSecretScrubber(secrets).redact;
+}
+
+function describeTargets(sandbox: boolean, worker: boolean): string {
+  if (sandbox && worker) return 'sandbox + worker process';
+  return sandbox ? 'sandbox' : 'worker process';
+}
+
+function vaultUnavailable(err: unknown): SharedEnvError {
+  const reason = err instanceof Error ? err.message : String(err);
+  return new SharedEnvError(`The vault could not be opened, so nothing was changed: ${reason}`, 503);
 }
 
 /**
@@ -110,18 +110,88 @@ export class SharedEnvService {
     private readonly vault: SecretVault,
   ) {}
 
-  private async toPublic(record: SharedEnvRecord): Promise<SharedEnvVar> {
-    const value = await this.vault.getSecret(vaultKey(record.id));
+  private async toPublic(
+    record: SharedEnvRecord,
+    usage = this.store.sharedEnvUsageSummary().get(record.id),
+  ): Promise<SharedEnvVar> {
+    let value: string | null = null;
+    let unreadable = false;
+    try {
+      value = await this.vault.getSecret(vaultKey(record.id));
+    } catch {
+      // Fail closed: show the entry as unreadable instead of failing the list,
+      // so it can still be deleted.
+      unreadable = true;
+    }
     return {
       ...record,
       value: record.secret ? null : value,
       has_value: value !== null,
+      unreadable,
+      last_used_at: usage?.last_used_at ?? null,
+      last_exposed_at: usage?.last_exposed_at ?? null,
     };
   }
 
   async list(): Promise<SharedEnvVar[]> {
     const records = this.store.listSharedEnv();
-    return Promise.all(records.map((r) => this.toPublic(r)));
+    const usage = this.store.sharedEnvUsageSummary();
+    return Promise.all(records.map((r) => this.toPublic(r, usage.get(r.id))));
+  }
+
+  /** The usage log of one variable, newest first. Never contains values. */
+  usage(id: string, limit = 100): SharedEnvUsageEntry[] {
+    if (!this.store.getSharedEnv(id)) throw new SharedEnvError('Shared variable not found', 404);
+    return this.store.listSharedEnvUsage(id, limit);
+  }
+
+  /** Records which variables a task received, and where. */
+  recordInjection(taskId: string, injections: SharedEnvInjection[]): void {
+    this.store.recordSharedEnvUsage(
+      injections
+        .filter((i) => i.sandbox || i.worker)
+        .map((i) => ({
+          env_id: i.id,
+          task_id: taskId,
+          event: 'injected' as const,
+          detail: describeTargets(i.sandbox, i.worker),
+        })),
+    );
+  }
+
+  /**
+   * Records that values turned up in agent tool output, from the hits the
+   * vm_bridge reported. Returns a count per variable name for the task log.
+   */
+  recordExposures(
+    taskId: string,
+    entries: ResolvedSharedEnv['entries'],
+    hits: RedactionHit[],
+  ): Map<string, number> {
+    const idByName = new Map(entries.map((e) => [e.name, e.id]));
+    const perEvent = new Map<string, Map<string, number>>();
+    const totals = new Map<string, number>();
+    for (const hit of hits) {
+      for (const name of new Set(hit.names)) {
+        if (!idByName.has(name)) continue;
+        const key = `${name}\u0000${hit.kind}`;
+        const tools = perEvent.get(key) ?? new Map<string, number>();
+        tools.set(hit.tool, (tools.get(hit.tool) ?? 0) + 1);
+        perEvent.set(key, tools);
+        totals.set(name, (totals.get(name) ?? 0) + 1);
+      }
+    }
+    const events = [...perEvent.entries()].map(([key, tools]) => {
+      const [name, kind] = key.split('\u0000') as [string, RedactionHit['kind']];
+      return {
+        env_id: idByName.get(name)!,
+        task_id: taskId,
+        event: kind,
+        detail: [...tools.entries()].map(([tool, n]) => `${n}× ${tool}`).join(', '),
+      };
+    });
+    this.store.recordSharedEnvUsage(events);
+    return totals;
   }
 
   /** Names and placement only, never values: safe to hand to an orchestrator. */
@@ -163,8 +233,18 @@ export class SharedEnvService {
       await this.vault.setSecret(vaultKey(record.id), input.value);
     } catch (err) {
       this.store.deleteSharedEnv(record.id);
-      throw err;
+      throw vaultUnavailable(err);
     }
+    this.store.recordSharedEnvUsage([
+      {
+        env_id: record.id,
+        event: 'created',
+        detail: `${record.secret ? 'secret' : 'plain'} · ${describeTargets(
+          record.target !== 'worker',
+          record.target !== 'sandbox',
+        )} · ${record.scope === 'global' ? 'all projects' : 'one project'}`,
+      },
+    ]);
     return this.toPublic(record);
   }
 
@@ -180,7 +260,11 @@ export class SharedEnvService {
       );
     }
     if (patch.value !== undefined) {
-      await this.vault.setSecret(vaultKey(id), patch.value);
+      try {
+        await this.vault.setSecret(vaultKey(id), patch.value);
+      } catch (err) {
+        throw vaultUnavailable(err);
+      }
     }
     const updated = this.store.updateSharedEnv(id, {
       description: patch.description,
@@ -188,12 +272,31 @@ export class SharedEnvService {
       target: patch.target,
     });
     if (!updated) throw new SharedEnvError('Shared variable not found', 404);
+
+    const changes: string[] = [];
+    if (updated.target !== existing.target) {
+      changes.push(`target ${existing.target} → ${updated.target}`);
+    }
+    if (updated.secret !== existing.secret) {
+      changes.push(updated.secret ? 'marked secret' : 'marked plain');
+    }
+    if (updated.description !== existing.description) changes.push('description edited');
+    const events: Parameters<StateStore['recordSharedEnvUsage']>[0] = [];
+    if (patch.value !== undefined) {
+      events.push({ env_id: id, event: 'value_changed', detail: 'new value stored' });
+    }
+    if (changes.length > 0) {
+      events.push({ env_id: id, event: 'updated', detail: changes.join(', ') });
+    }
+    this.store.recordSharedEnvUsage(events);
     return this.toPublic(updated);
   }
 
   async delete(id: string): Promise<boolean> {
     const existed = this.store.deleteSharedEnv(id);
-    await this.vault.deleteSecret(vaultKey(id));
+    // The entry is gone either way; a vault that cannot be opened keeps an
+    // unreadable copy of the value, which is harmless without its key.
+    await this.vault.deleteSecret(vaultKey(id)).catch(() => {});
     return existed;
   }
 
@@ -225,14 +328,33 @@ export class SharedEnvService {
       }
     }
 
-    const resolved: ResolvedSharedEnv = { sandbox: {}, worker: {}, secrets: [], missing: [] };
+    const resolved: ResolvedSharedEnv = {
+      sandbox: {},
+      worker: {},
+      secrets: [],
+      missing: [],
+      unreadable: [],
+      entries: [],
+    };
     for (const record of chosen.values()) {
       if (!ENV_NAME_RE.test(record.name) || isReservedEnvName(record.name)) continue;
-      const value = await this.vault.getSecret(vaultKey(record.id));
+      let value: string | null;
+      try {
+        value = await this.vault.getSecret(vaultKey(record.id));
+      } catch {
+        resolved.unreadable.push(record.name);
+        continue;
+      }
       if (value === null) {
         resolved.missing.push(record.name);
         continue;
       }
+      resolved.entries.push({
+        id: record.id,
+        name: record.name,
+        target: record.target,
+        secret: record.secret,
+      });
       if (record.target === 'sandbox' || record.target === 'both') {
         resolved.sandbox[record.name] = value;
       }

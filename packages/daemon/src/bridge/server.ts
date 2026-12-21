@@ -3,6 +3,12 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { VM_BRIDGE_TOOLS } from '@vm-swarm/shared';
 import { SANDBOX_ENV_FILE_RE, SbxManager } from '../sbx/manager.js';
+import {
+  appendRedactionHit,
+  createSecretScrubber,
+  readRedactionFile,
+  type SecretScrubber,
+} from '../vault/redact.js';
 import { resolveSafeVmPath } from './path-guard.js';
 
 function shellQuote(value: string): string {
@@ -35,6 +41,91 @@ export interface VmBridgeTools {
 export interface VmBridgeOptions {
   /** Env file inside the sandbox with shared vault variables, sourced before vm_exec. */
   envFile?: string | null;
+  /**
+   * Host file with the task's secret values (see vault/redact.ts). Every tool
+   * result is scrubbed of them before it reaches the worker CLI, and so the
+   * model provider.
+   */
+  redactFile?: string | null;
+}
+
+type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+/**
+ * Keeps vault values out of everything the bridge returns. Loaded once when
+ * the bridge starts; if the redaction list cannot be read, every tool refuses
+ * to run (fail closed) rather than return unscrubbed output.
+ */
+export class OutputGuard {
+  private readonly scrubber: SecretScrubber;
+  readonly failure: string | null;
+
+  constructor(private readonly redactFile: string | null | undefined) {
+    let scrubber = createSecretScrubber([]);
+    let failure: string | null = null;
+    if (redactFile) {
+      try {
+        scrubber = createSecretScrubber(readRedactionFile(redactFile));
+      } catch (err) {
+        failure = `Isomer could not load the list of vault values to hide (${
+          err instanceof Error ? err.message : String(err)
+        }), so this tool refuses to return output. Stop and report this error.`;
+      }
+    }
+    this.scrubber = scrubber;
+    this.failure = failure;
+  }
+
+  private record(tool: string, kind: 'redacted' | 'withheld', names: string[]): void {
+    if (names.length > 0 && this.redactFile) {
+      appendRedactionHit(this.redactFile, { tool, kind, names });
+    }
+  }
+
+  /** Redacts vault values from text the tool returns. */
+  text(tool: string, text: string): string {
+    if (!this.scrubber.active || !text) return text;
+    const { text: out, names } = this.scrubber.scrub(text);
+    this.record(tool, 'redacted', names);
+    return out;
+  }
+
+  /** File content that contains a vault value is withheld entirely, as Nod does. */
+  fileContent(tool: string, path: string, content: string): ToolResult {
+    const names = this.scrubber.active ? this.scrubber.find(content) : [];
+    if (names.length === 0) return { content: [{ type: 'text', text: content }] };
+    this.record(tool, 'withheld', names);
+    const vars = names.map((n) => '$' + n).join(', ');
+    return {
+      content: [
+        {
+          type: 'text',
+          text:
+            `Withheld: ${path} contains the value of the vault variable(s) ${vars}. ` +
+            'Isomer never returns vault values to the model. Do not hard-code them: ' +
+            `reference ${vars} in commands (they are set for vm_exec) or have the program read them from the environment.`,
+        },
+      ],
+      isError: true,
+    };
+  }
+
+  /** Runs a tool, scrubbing its result and any error message. */
+  async run(tool: string, fn: () => Promise<ToolResult>): Promise<ToolResult> {
+    if (this.failure) {
+      return { content: [{ type: 'text', text: this.failure }], isError: true };
+    }
+    try {
+      const result = await fn();
+      return {
+        ...result,
+        content: result.content.map((c) => ({ ...c, text: this.text(tool, c.text) })),
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { content: [{ type: 'text', text: this.text(tool, message) }], isError: true };
+    }
+  }
 }
 
 /** Prefixes a command so it runs with the task's shared variables exported. */
@@ -174,10 +265,12 @@ export function createVmBridgeMcpServer(
   opts: VmBridgeOptions = {},
 ): McpServer {
   const handlers = createVmBridgeHandlers(sandboxName, workspaceRoot, sbx, opts);
+  const guard = new OutputGuard(opts.redactFile);
   const server = new McpServer({
     name: 'vm_bridge',
     version: '0.1.0',
   });
+  const text = (value: string): ToolResult => ({ content: [{ type: 'text', text: value }] });
 
   server.tool(
     'vm_exec',
@@ -187,13 +280,20 @@ export function createVmBridgeMcpServer(
       workdir: z.string().optional(),
       timeout_sec: z.number().int().min(1).max(1800).optional(),
     },
-    async (args) => {
-      const result = await handlers.vmExec(args);
-      return {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-        isError: result.exit_code !== 0,
-      };
-    },
+    (args) =>
+      guard.run('vm_exec', async () => {
+        const result = await handlers.vmExec(args);
+        // Scrub each stream before JSON encoding, so the markers stay readable.
+        const scrubbed = {
+          ...result,
+          stdout: guard.text('vm_exec', result.stdout),
+          stderr: guard.text('vm_exec', result.stderr),
+        };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(scrubbed, null, 2) }],
+          isError: result.exit_code !== 0,
+        };
+      }),
   );
 
   server.tool(
@@ -204,9 +304,10 @@ export function createVmBridgeMcpServer(
       start_line: z.number().int().min(1).optional(),
       end_line: z.number().int().min(1).optional(),
     },
-    async (args) => ({
-      content: [{ type: 'text', text: await handlers.vmReadFile(args) }],
-    }),
+    (args) =>
+      guard.run('vm_read_file', async () =>
+        guard.fileContent('vm_read_file', args.path, await handlers.vmReadFile(args)),
+      ),
   );
 
   server.tool(
@@ -216,9 +317,7 @@ export function createVmBridgeMcpServer(
       path: z.string().min(1),
       content: z.string(),
     },
-    async (args) => ({
-      content: [{ type: 'text', text: await handlers.vmWriteFile(args) }],
-    }),
+    (args) => guard.run('vm_write_file', async () => text(await handlers.vmWriteFile(args))),
   );
 
   server.tool(
@@ -229,9 +328,7 @@ export function createVmBridgeMcpServer(
       old_text: z.string().min(1),
       new_text: z.string(),
     },
-    async (args) => ({
-      content: [{ type: 'text', text: await handlers.vmEditFile(args) }],
-    }),
+    (args) => guard.run('vm_edit_file', async () => text(await handlers.vmEditFile(args))),
   );
 
   server.tool(
@@ -241,9 +338,7 @@ export function createVmBridgeMcpServer(
       path: z.string().optional(),
       max_depth: z.number().int().min(1).max(10).optional(),
     },
-    async (args) => ({
-      content: [{ type: 'text', text: await handlers.vmListFiles(args) }],
-    }),
+    (args) => guard.run('vm_list_files', async () => text(await handlers.vmListFiles(args))),
   );
 
   server.tool(
@@ -253,18 +348,11 @@ export function createVmBridgeMcpServer(
       pattern: z.string().min(1),
       path: z.string().optional(),
     },
-    async (args) => ({
-      content: [{ type: 'text', text: await handlers.vmSearch(args) }],
-    }),
+    (args) => guard.run('vm_search', async () => text(await handlers.vmSearch(args))),
   );
 
-  server.tool(
-    'vm_git_status',
-    VM_BRIDGE_TOOLS.vm_git_status,
-    {},
-    async () => ({
-      content: [{ type: 'text', text: await handlers.vmGitStatus() }],
-    }),
+  server.tool('vm_git_status', VM_BRIDGE_TOOLS.vm_git_status, {}, () =>
+    guard.run('vm_git_status', async () => text(await handlers.vmGitStatus())),
   );
 
   server.tool(
@@ -273,9 +361,7 @@ export function createVmBridgeMcpServer(
     {
       message: z.string().min(1),
     },
-    async (args) => ({
-      content: [{ type: 'text', text: await handlers.vmGitCommit(args) }],
-    }),
+    (args) => guard.run('vm_git_commit', async () => text(await handlers.vmGitCommit(args))),
   );
 
   return server;

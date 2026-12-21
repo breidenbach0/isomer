@@ -32,6 +32,7 @@ import {
   UpdateSettingsSchema,
   UpdateSharedEnvSchema,
   type MonitorSnapshot,
+  type SharedEnvUsageResponse,
   type TaskLogEvent,
   type TaskRecord,
 } from '@vm-swarm/shared';
@@ -987,6 +988,16 @@ ${body}
           sendJson(res, 201, await sharedEnv.create(parsed));
           return;
         }
+      }
+      const sharedEnvUsageMatch = pathname.match(/^\/api\/vault\/env\/([^/]+)\/usage$/);
+      if (sharedEnvUsageMatch && method === 'GET') {
+        const limit = Number(url.searchParams.get('limit') ?? 100);
+        const entries = sharedEnv.usage(
+          decodeURIComponent(sharedEnvUsageMatch[1]),
+          Number.isFinite(limit) ? limit : 100,
+        );
+        sendJson(res, 200, { entries } satisfies SharedEnvUsageResponse);
+        return;
       }
       const sharedEnvMatch = pathname.match(/^\/api\/vault\/env\/([^/]+)$/);
       if (sharedEnvMatch) {

@@ -19,6 +19,8 @@ import {
   type RuntimeInstallState,
   type RuntimesResponse,
   type SandboxRuntime,
+  type SharedEnvUsageEntry,
+  type SharedEnvUsageResponse,
   type SharedEnvVar,
   type SystemResourcesInfo,
   type TaskAttachmentInput,
@@ -104,6 +106,21 @@ function makeDefaultSettings(): DaemonSettings {
   };
 }
 
+function minutesAgo(minutes: number): string {
+  return new Date(Date.now() - minutes * 60_000).toISOString();
+}
+
+function makeDefaultSharedEnvUsage(): SharedEnvUsageEntry[] {
+  return [
+    { id: 6, env_id: 'env_demo_db', task_id: 'task_demo_42', event: 'redacted', detail: '1× vm_exec', created_at: minutesAgo(12) },
+    { id: 5, env_id: 'env_demo_db', task_id: 'task_demo_42', event: 'injected', detail: 'sandbox', created_at: minutesAgo(14) },
+    { id: 4, env_id: 'env_demo_node', task_id: 'task_demo_42', event: 'injected', detail: 'sandbox + worker process', created_at: minutesAgo(14) },
+    { id: 3, env_id: 'env_demo_db', task_id: 'task_demo_17', event: 'injected', detail: 'sandbox', created_at: minutesAgo(180) },
+    { id: 2, env_id: 'env_demo_db', task_id: null, event: 'created', detail: 'secret · sandbox · all projects', created_at: minutesAgo(60 * 26) },
+    { id: 1, env_id: 'env_demo_node', task_id: null, event: 'created', detail: 'plain · sandbox + worker process · all projects', created_at: minutesAgo(60 * 26) },
+  ];
+}
+
 function makeDefaultSharedEnv(): SharedEnvVar[] {
   const now = new Date().toISOString();
   return [
@@ -117,6 +134,9 @@ function makeDefaultSharedEnv(): SharedEnvVar[] {
       target: 'sandbox',
       value: null,
       has_value: true,
+      unreadable: false,
+      last_used_at: minutesAgo(14),
+      last_exposed_at: minutesAgo(12),
       created_at: now,
       updated_at: now,
     },
@@ -130,6 +150,9 @@ function makeDefaultSharedEnv(): SharedEnvVar[] {
       target: 'both',
       value: 'test',
       has_value: true,
+      unreadable: false,
+      last_used_at: minutesAgo(14),
+      last_exposed_at: null,
       created_at: now,
       updated_at: now,
     },
@@ -245,6 +268,7 @@ export function createPreviewApi() {
   let settings: DaemonSettings = makeDefaultSettings();
   let network: NetworkPolicy = makeDefaultNetwork();
   let sharedEnv: SharedEnvVar[] = makeDefaultSharedEnv();
+  let sharedEnvUsage: SharedEnvUsageEntry[] = makeDefaultSharedEnvUsage();
   let sandboxes: MonitorSandboxEntry[] = makeDefaultSandboxes();
   let totalReaped = 0;
   let lastReapAt: string | null = new Date(Date.now() - 42_000).toISOString();
@@ -371,6 +395,7 @@ export function createPreviewApi() {
     settings = makeDefaultSettings();
     network = makeDefaultNetwork();
     sharedEnv = makeDefaultSharedEnv();
+    sharedEnvUsage = makeDefaultSharedEnvUsage();
     sandboxes = makeDefaultSandboxes();
     totalReaped = 0;
     lastReapAt = new Date().toISOString();
@@ -668,10 +693,24 @@ export function createPreviewApi() {
         target: input.target ?? 'sandbox',
         value: secret ? null : input.value,
         has_value: true,
+        unreadable: false,
+        last_used_at: null,
+        last_exposed_at: null,
         created_at: now,
         updated_at: now,
       };
       sharedEnv = [...sharedEnv, entry];
+      sharedEnvUsage = [
+        {
+          id: Date.now(),
+          env_id: entry.id,
+          task_id: null,
+          event: 'created',
+          detail: `${secret ? 'secret' : 'plain'} · ${entry.target === 'both' ? 'sandbox + worker process' : entry.target === 'worker' ? 'worker process' : 'sandbox'} · ${scope === 'global' ? 'all projects' : 'one project'}`,
+          created_at: now,
+        },
+        ...sharedEnvUsage,
+      ];
       return { ...entry };
     },
     updateSharedEnv: async (id: string, patch: UpdateSharedEnvInput): Promise<SharedEnvVar> => {
@@ -695,8 +734,12 @@ export function createPreviewApi() {
     deleteSharedEnv: async (id: string) => {
       const before = sharedEnv.length;
       sharedEnv = sharedEnv.filter((e) => e.id !== id);
+      sharedEnvUsage = sharedEnvUsage.filter((e) => e.env_id !== id);
       return { deleted: sharedEnv.length < before };
     },
+    getSharedEnvUsage: async (id: string): Promise<SharedEnvUsageResponse> => ({
+      entries: sharedEnvUsage.filter((e) => e.env_id === id).map((e) => ({ ...e })),
+    }),
     getOrchestratorContext: async (): Promise<OrchestratorContextResponse> => {
       const capabilities: OrchestratorCapabilities = {
         generated_at: new Date().toISOString(),

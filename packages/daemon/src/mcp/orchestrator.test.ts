@@ -1,6 +1,11 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it } from 'vitest';
+import {
+  ORCHESTRATOR_PROMPTS,
+  ORCHESTRATOR_TOOL_PARAMS,
+  ORCHESTRATOR_TOOLS,
+} from '@vm-swarm/shared';
 import { ResourceLimitError } from '../runner/executor.js';
 import {
   createOrchestratorMcpServer,
@@ -82,6 +87,44 @@ describe('Orchestrator MCP server', () => {
     expect(text).toContain('# Live briefing');
     expect(text).toContain('Goal: Add dark mode');
     expect(text).toContain('Repository: /Users/dev/app');
+
+    await client.close();
+    await server.close();
+  });
+
+  it('exposes exactly the tools, parameters and prompts the dashboard catalog lists', async () => {
+    const server = createOrchestratorMcpServer(makeFakeBackend());
+    const client = new Client({ name: 'test-client', version: '0.1.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name).sort()).toEqual(Object.keys(ORCHESTRATOR_TOOLS).sort());
+    for (const tool of tools) {
+      const name = tool.name as keyof typeof ORCHESTRATOR_TOOLS;
+      expect(tool.description).toBe(ORCHESTRATOR_TOOLS[name]);
+      const catalog = ORCHESTRATOR_TOOL_PARAMS[name];
+      const props = (tool.inputSchema.properties ?? {}) as Record<
+        string,
+        { type?: string; description?: string }
+      >;
+      expect(Object.keys(props).sort()).toEqual(catalog.map((p) => p.name).sort());
+      expect([...(tool.inputSchema.required ?? [])].sort()).toEqual(
+        catalog.filter((p) => p.required).map((p) => p.name).sort(),
+      );
+      for (const param of catalog) {
+        expect(props[param.name].type).toBe(param.type);
+        expect(props[param.name].description).toBe(param.description);
+      }
+    }
+
+    const { prompts } = await client.listPrompts();
+    expect(prompts.map((p) => p.name)).toEqual(Object.keys(ORCHESTRATOR_PROMPTS));
+    const orchestrate = prompts[0];
+    expect(orchestrate.description).toBe(ORCHESTRATOR_PROMPTS.orchestrate.description);
+    expect(orchestrate.arguments?.map((a) => [a.name, Boolean(a.required)])).toEqual(
+      ORCHESTRATOR_PROMPTS.orchestrate.args.map((a) => [a.name, a.required]),
+    );
 
     await client.close();
     await server.close();

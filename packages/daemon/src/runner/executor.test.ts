@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { StateStore } from '../db/store.js';
 import { projectSandboxName, SbxManager } from '../sbx/manager.js';
 import { CreateSharedEnvSchema } from '@vm-swarm/shared';
+import { appendRedactionHit, hitsFilePath, readRedactionFile } from '../vault/redact.js';
 import { EncryptedFileVault } from '../vault/secrets.js';
 import { SharedEnvService } from '../vault/shared-env.js';
 import { ResourceLimitError, TaskExecutor } from './executor.js';
@@ -675,6 +676,8 @@ describe('TaskExecutor', () => {
       let workerEnv: NodeJS.ProcessEnv = {};
       let bridgeArgs: string[] = [];
       let workerPrompt = '';
+      let redactFile = '';
+      let redactList: Array<{ name: string; value: string }> = [];
       const executor = new TaskExecutor({
         store,
         vault,
@@ -688,6 +691,12 @@ describe('TaskExecutor', () => {
           workerPrompt = inv.args.at(-1) ?? '';
           const cfgPath = inv.args[inv.args.indexOf('--mcp-config') + 1];
           bridgeArgs = JSON.parse(readFileSync(cfgPath, 'utf8')).mcpServers.vm_bridge.args;
+          redactFile = bridgeArgs[bridgeArgs.indexOf('--redact-file') + 1];
+          redactList = readRedactionFile(redactFile);
+          // What the vm_bridge reports when it hides a value from tool output.
+          appendRedactionHit(redactFile, { tool: 'vm_exec', kind: 'redacted', names: ['DATABASE_URL'] });
+          appendRedactionHit(redactFile, { tool: 'vm_exec', kind: 'redacted', names: ['DATABASE_URL'] });
+          appendRedactionHit(redactFile, { tool: 'vm_read_file', kind: 'withheld', names: ['DATABASE_URL'] });
           const stdout = new PassThrough();
           const stderr = new PassThrough();
           setTimeout(() => {
@@ -722,6 +731,7 @@ describe('TaskExecutor', () => {
       }
       expect(bridgeArgs).toEqual(expect.arrayContaining(['--env-file', envFile]));
       expect(workerPrompt).toContain('$DATABASE_URL');
+      expect(workerPrompt).toContain('Never ask for passwords, API keys or tokens');
       expect(workerPrompt).not.toContain('sup3r-s3cret');
 
       // Worker-target variables go to the worker process, sandbox ones do not.
@@ -737,6 +747,33 @@ describe('TaskExecutor', () => {
       expect(logs).toContain('connected to [redacted:DATABASE_URL]');
       expect(logs).not.toContain('sup3r-s3cret');
       expect(logs).toContain('Injected shared variable(s) into sandbox commands: DATABASE_URL');
+
+      // The bridge got every secret on a private host file, removed afterwards.
+      expect(redactFile.startsWith(join(dataDir, 'redact'))).toBe(true);
+      expect(redactList.map((s) => s.name).sort()).toEqual(['DATABASE_URL', 'NPM_TOKEN']);
+      expect(existsSync(redactFile)).toBe(false);
+      expect(existsSync(hitsFilePath(redactFile))).toBe(false);
+      expect(logs).toContain(
+        'Hid vault value(s) that appeared in agent tool output: DATABASE_URL (3×); file reads containing them were withheld',
+      );
+
+      // Usage log: where each variable went, and that one turned up in output.
+      const [db, npm] = (await sharedEnv.list()).sort((a, b) => a.name.localeCompare(b.name));
+      const dbEvents = sharedEnv.usage(db.id).map((e) => `${e.event}:${e.detail}`);
+      expect(dbEvents).toEqual(
+        expect.arrayContaining([
+          'injected:sandbox',
+          'redacted:2× vm_exec',
+          'withheld:1× vm_read_file',
+          expect.stringMatching(/^created:secret · sandbox · all projects$/),
+        ]),
+      );
+      expect(sharedEnv.usage(npm.id).map((e) => `${e.event}:${e.detail}`)).toContain(
+        'injected:worker process',
+      );
+      expect(db.last_used_at).not.toBeNull();
+      expect(db.last_exposed_at).not.toBeNull();
+      expect(npm.last_exposed_at).toBeNull();
     } finally {
       store.close();
       rmSync(dataDir, { recursive: true, force: true });

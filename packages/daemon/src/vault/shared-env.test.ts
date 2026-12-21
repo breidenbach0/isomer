@@ -126,6 +126,64 @@ describe('SharedEnvService', () => {
     expect(await vault.getSecret(`env:${created.id}`)).toBeNull();
     expect(await service.list()).toEqual([]);
   });
+
+  it('keeps working when the vault cannot be opened: entries show as unreadable and can be deleted', async () => {
+    const created = await service.create(
+      CreateSharedEnvSchema.parse({ name: 'API_TOKEN', value: 'token-value-123' }),
+    );
+    // The key file disappears (e.g. a restored backup without it).
+    rmSync(join(dir, '.vault.key'));
+    const broken = new SharedEnvService(store, new EncryptedFileVault(join(dir, 'vault.enc')));
+
+    const [entry] = await broken.list();
+    expect(entry).toMatchObject({ name: 'API_TOKEN', unreadable: true, has_value: false });
+
+    const resolved = await broken.resolveForProject(dir);
+    expect(resolved.unreadable).toEqual(['API_TOKEN']);
+    expect(resolved.sandbox).toEqual({});
+
+    await expect(
+      broken.create(CreateSharedEnvSchema.parse({ name: 'OTHER', value: 'x-value' })),
+    ).rejects.toMatchObject({ status: 503 });
+    expect(store.findSharedEnv('OTHER', 'global', null)).toBeNull();
+
+    expect(await broken.delete(created.id)).toBe(true);
+    expect(await broken.list()).toEqual([]);
+  });
+
+  it('logs creation, changes and task use without ever storing a value', async () => {
+    const created = await service.create(
+      CreateSharedEnvSchema.parse({ name: 'API_TOKEN', value: 'token-value-123' }),
+    );
+    await service.update(created.id, { value: 'token-value-456', target: 'both' });
+    service.recordInjection('task_1', [{ id: created.id, sandbox: true, worker: true }]);
+    const totals = service.recordExposures(
+      'task_1',
+      [{ id: created.id, name: 'API_TOKEN', target: 'both', secret: true }],
+      [
+        { tool: 'vm_exec', kind: 'redacted', names: ['API_TOKEN'], at: '' },
+        { tool: 'vm_exec', kind: 'redacted', names: ['API_TOKEN', 'UNKNOWN'], at: '' },
+      ],
+    );
+    expect(totals).toEqual(new Map([['API_TOKEN', 2]]));
+
+    const log = service.usage(created.id).map((e) => [e.event, e.detail, e.task_id]);
+    expect(log).toEqual([
+      ['redacted', '2× vm_exec', 'task_1'],
+      ['injected', 'sandbox + worker process', 'task_1'],
+      ['updated', 'target sandbox → both', null],
+      ['value_changed', 'new value stored', null],
+      ['created', 'secret · sandbox · all projects', null],
+    ]);
+    expect(JSON.stringify(log)).not.toContain('token-value');
+
+    const [entry] = await service.list();
+    expect(entry.last_used_at).not.toBeNull();
+    expect(entry.last_exposed_at).not.toBeNull();
+
+    await service.delete(created.id);
+    expect(store.listSharedEnvUsage(created.id)).toEqual([]);
+  });
 });
 
 describe('shared env validation', () => {
