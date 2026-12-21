@@ -49,8 +49,19 @@ Open the local dashboard at **http://127.0.0.1:4317** to run the 3-step Setup Wi
 isomer start              # Start persistent background daemon & HTTPS tunnel
 isomer start --foreground # Run in foreground
 isomer status             # Check daemon status
-isomer stop               # Stop background daemon
+isomer stop               # Stop background daemon (waits until it has exited)
+isomer restart            # Stop, then start again (e.g. after a rebuild)
 isomer mcp                # Stdio MCP bridge for local coding clients
+```
+
+The `isomer` command is created by the curl installer in `~/.local/bin` (add that folder to your `PATH`). If you installed with `git clone` and npm, run the same commands from the Isomer folder through npm:
+
+```bash
+npm start          # isomer start
+npm stop           # isomer stop
+npm restart        # isomer restart
+npm run status     # isomer status
+npm run update     # git pull, npm install, npm run build, then restart
 ```
 
 ## Architecture

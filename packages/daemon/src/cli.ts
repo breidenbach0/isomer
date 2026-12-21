@@ -67,6 +67,56 @@ async function ensureDaemonRunning(): Promise<void> {
   throw new Error(`Timed out waiting for isomer daemon on ${DAEMON_URL}`);
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM: it exists but belongs to someone else.
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Stops the daemon and waits until it has really exited, so that a `start`
+ * right after it launches the new build instead of finding the old process.
+ * Returns false if a daemon is still answering afterwards.
+ */
+async function stopDaemon(): Promise<boolean> {
+  if (existsSync(PID_FILE)) {
+    const pid = Number(readFileSync(PID_FILE, 'utf8').trim());
+    if (Number.isInteger(pid) && pid > 0 && processAlive(pid)) {
+      process.kill(pid, 'SIGTERM');
+      for (let i = 0; i < 75 && processAlive(pid); i += 1) await sleep(200);
+      if (processAlive(pid)) {
+        console.error(`isomer daemon (PID ${pid}) did not exit within 15 s.`);
+        return false;
+      }
+      console.log(`Stopped isomer daemon (PID ${pid}).`);
+    } else {
+      console.log('isomer daemon process already exited.');
+    }
+    rmSync(PID_FILE, { force: true });
+  }
+  for (let i = 0; i < 25; i += 1) {
+    if (!(await isDaemonHealthy())) return true;
+    await sleep(200);
+  }
+  console.error(
+    `Something still answers on ${DAEMON_URL}, but there is no PID file in ${DATA_DIR} for it. ` +
+      'Stop that process yourself (it may have been started with another ISOMER_HOME), then start again.',
+  );
+  return false;
+}
+
+function printRunning(): void {
+  console.log(`isomer daemon running at ${DAEMON_URL}`);
+  console.log(`Dashboard:  ${DAEMON_URL}`);
+  console.log(`MCP (HTTP): ${DAEMON_URL}/mcp`);
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const subcommand = args[0] ?? 'start';
@@ -111,18 +161,17 @@ async function main(): Promise<void> {
   }
 
   if (subcommand === 'stop') {
-    if (!existsSync(PID_FILE)) {
+    if (!existsSync(PID_FILE) && !(await isDaemonHealthy())) {
       console.log('isomer daemon is not running.');
       return;
     }
-    const pid = Number(readFileSync(PID_FILE, 'utf8').trim());
-    try {
-      process.kill(pid, 'SIGTERM');
-      console.log(`Stopped isomer daemon (PID ${pid}).`);
-    } catch {
-      console.log('isomer daemon process already exited.');
-    }
-    rmSync(PID_FILE, { force: true });
+    process.exit((await stopDaemon()) ? 0 : 1);
+  }
+
+  if (subcommand === 'restart') {
+    if (!(await stopDaemon())) process.exit(1);
+    await ensureDaemonRunning();
+    printRunning();
     return;
   }
 
@@ -140,9 +189,7 @@ async function main(): Promise<void> {
     const foreground = args.includes('--foreground') || args.includes('-f');
     if (!foreground) {
       await ensureDaemonRunning();
-      console.log(`isomer daemon running at ${DAEMON_URL}`);
-      console.log(`Dashboard:  ${DAEMON_URL}`);
-      console.log(`MCP (HTTP): ${DAEMON_URL}/mcp`);
+      printRunning();
       return;
     }
 
@@ -185,7 +232,7 @@ async function main(): Promise<void> {
   }
 
   console.error(`Unknown command: ${subcommand}`);
-  console.error('Usage: isomer <start [--foreground] | stop | status | mcp | bridge>');
+  console.error('Usage: isomer <start [--foreground] | stop | restart | status | mcp | bridge>');
   process.exit(1);
 }
 
